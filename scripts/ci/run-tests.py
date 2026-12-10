@@ -127,31 +127,62 @@ def candidate_pids(deadline):
         raise RuntimeError("invalid process metadata during target cleanup") from None
 
 
-def owned_identity(pid, marker, deadline):
+def linux_start_identity(pid, deadline, operation="stat"):
+    cleanup_time_left(deadline)
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as source:
+            fields = source.read().rsplit(")", 1)[1].split()
+        if fields[0] == "Z":
+            return None
+        return fields[19]  # /proc stat field 22: kernel start time in clock ticks.
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ESRCH):
+            return None
+        raise RuntimeError(
+            f"cannot inspect process ownership (pid={pid}, operation={operation}, errno={error.errno})"
+        ) from None
+    except (IndexError, ValueError):
+        raise RuntimeError(
+            f"invalid process metadata during target cleanup (pid={pid}, operation={operation})"
+        ) from None
+
+
+def existing_linux_processes(deadline):
+    if not sys.platform.startswith("linux"):
+        return {}
+    baseline = {}
+    for pid in candidate_pids(deadline):
+        identity = linux_start_identity(pid, deadline, "baseline-stat")
+        if identity is not None:
+            baseline[pid] = identity
+    return baseline
+
+
+def owned_identity(pid, marker, deadline, baseline=None):
     cleanup_time_left(deadline)
     if pid == os.getpid():
         return None
     if sys.platform.startswith("linux"):
+        before = linux_start_identity(pid, deadline)
+        if before is None:
+            return None
+        # These exact identities predate this target's inherited marker. Directory
+        # ownership alone does not make a host process's /proc environ readable.
+        if baseline is not None and baseline.get(pid) == before:
+            return None
         try:
-            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as source:
-                before = source.read().rsplit(")", 1)[1].split()
-            if before[0] == "Z":
-                return None
             with open(f"/proc/{pid}/environ", "rb") as source:
                 belongs = marker in source.read().split(b"\0")
-            if not belongs:
-                return None
-            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as source:
-                after = source.read().rsplit(")", 1)[1].split()
-            if after[0] == "Z" or before[19] != after[19]:
-                return None
-            return after[19]  # /proc stat field 22: kernel start time in clock ticks.
         except OSError as error:
             if error.errno in (errno.ENOENT, errno.ESRCH):
                 return None
-            raise RuntimeError("cannot inspect process ownership") from None
-        except (IndexError, ValueError):
-            raise RuntimeError("invalid process metadata during target cleanup") from None
+            raise RuntimeError(
+                f"cannot inspect process ownership (pid={pid}, operation=environ, errno={error.errno})"
+            ) from None
+        if not belongs:
+            return None
+        after = linux_start_identity(pid, deadline, "stat-recheck")
+        return after if after == before else None
     output = ps_output(
         ["-Eww", "-x", "-p", str(pid), "-o", "lstart=,state=,command="],
         deadline,
@@ -172,16 +203,16 @@ def owned_identity(pid, marker, deadline):
     return None
 
 
-def owned_processes(marker, deadline):
+def owned_processes(marker, deadline, baseline=None):
     found = {}
     for pid in candidate_pids(deadline):
-        identity = owned_identity(pid, marker, deadline)
+        identity = owned_identity(pid, marker, deadline, baseline)
         if identity is not None:
             found[pid] = identity
     return found
 
 
-def kill_owned(pid, identity, marker, deadline):
+def kill_owned(pid, identity, marker, deadline, baseline=None):
     pidfd = None
     try:
         if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
@@ -192,7 +223,7 @@ def kill_owned(pid, identity, marker, deadline):
                     raise
         # Never signal from a saved PID alone. On Linux pidfd also binds the signal
         # to this process; other Unix hosts recheck both launch identity and marker.
-        if owned_identity(pid, marker, deadline) != identity:
+        if owned_identity(pid, marker, deadline, baseline) != identity:
             return
         if pidfd is not None:
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
@@ -205,7 +236,7 @@ def kill_owned(pid, identity, marker, deadline):
             os.close(pidfd)
 
 
-def kill_process_tree(process, marker, job=None):
+def kill_process_tree(process, marker, job=None, baseline=None):
     deadline = time.monotonic() + CLEANUP_TIMEOUT
     try:
         if os.name == "nt":
@@ -216,7 +247,7 @@ def kill_process_tree(process, marker, job=None):
             empty_scans = 0
             while True:
                 process.poll()  # Reap the known root before checking for convergence.
-                owned = owned_processes(marker, deadline)
+                owned = owned_processes(marker, deadline, baseline)
                 if not owned and process.returncode is not None:
                     empty_scans += 1
                     if empty_scans == 2:
@@ -226,7 +257,7 @@ def kill_process_tree(process, marker, job=None):
                     # Capture descendants before terminating the root. Repeated discovery
                     # catches new forks and daemons already reparented out of its tree.
                     for pid in sorted(owned, key=lambda pid: pid == process.pid):
-                        kill_owned(pid, owned[pid], marker, deadline)
+                        kill_owned(pid, owned[pid], marker, deadline, baseline)
                     if process.poll() is None:
                         process.kill()
                 time.sleep(min(0.02, cleanup_time_left(deadline)))
@@ -250,6 +281,9 @@ def run_target(command, timeout, env, log_path, handle):
     marker_name = f"PI_MCP_CI_TARGET_{uuid.uuid4().hex}"
     child_env[marker_name] = "1"
     marker = f"{marker_name}=1".encode("ascii")
+    # Capture before Popen and keep this identity map unchanged through cleanup.
+    # Newly created candidates still require a readable marker or fail cleanup.
+    baseline = existing_linux_processes(time.monotonic() + CLEANUP_TIMEOUT)
     if os.name == "nt":
         from windows_job import WindowsJob
 
@@ -275,7 +309,7 @@ def run_target(command, timeout, env, log_path, handle):
             pass
         finally:
             try:
-                kill_process_tree(process, marker, job)
+                kill_process_tree(process, marker, job, baseline)
             except (OSError, RuntimeError, subprocess.TimeoutExpired):
                 say("FAIL: target process cleanup could not be confirmed", handle)
                 raise

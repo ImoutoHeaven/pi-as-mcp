@@ -6,6 +6,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -53,7 +54,15 @@ def spawn_fixture(mode, path, separate_session=False):
 
 
 def fixture(mode, path):
-    if mode == "sleep":
+    if mode in ("sleep", "private-sleep"):
+        if mode == "private-sleep":
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl.argtypes = [ctypes.c_int, *([ctypes.c_ulong] * 4)]
+            libc.prctl.restype = ctypes.c_int
+            if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE for this fixture only.
+                raise OSError(ctypes.get_errno(), "could not configure fixture dumpability")
         record(path)
         time.sleep(60)
         return
@@ -185,14 +194,17 @@ class TargetCleanupTests(unittest.TestCase):
                 kernel.CloseHandle(handle)
         # Keep a failed assertion from leaving the ordinary Unix fixtures running.
         if os.name != "nt":
-            for marker in self.markers:
+            for ownership in self.markers:
+                marker, baseline = ownership["marker"], ownership["baseline"]
+                if baseline is None:  # Startup failed before a target was created.
+                    continue
                 deadline = time.monotonic() + 3
                 while True:
-                    owned = runner.owned_processes(marker, deadline)
+                    owned = runner.owned_processes(marker, deadline, baseline)
                     if not owned:
                         break
                     for pid, identity in owned.items():
-                        runner.kill_owned(pid, identity, marker, deadline)
+                        runner.kill_owned(pid, identity, marker, deadline, baseline)
                     time.sleep(0.02)
         self.temporary.cleanup()
 
@@ -200,14 +212,16 @@ class TargetCleanupTests(unittest.TestCase):
         token = uuid.uuid4()
         marker_name = f"PI_MCP_CI_TARGET_{token.hex}"
         self.assertNotIn(marker_name, os.environ)
-        self.markers.append(f"{marker_name}=1".encode("ascii"))
+        ownership = {"marker": f"{marker_name}=1".encode("ascii"), "baseline": None}
+        self.markers.append(ownership)
         directory = self.directory / f"target-{len(self.markers)}"
         self.latest_directory = directory
         directory.mkdir()
         command = [sys.executable, str(SCRIPT), "--fixture", mode, str(directory)]
         cleanup = runner.kill_process_tree
 
-        def capture_and_cleanup(process, marker, job=None):
+        def capture_and_cleanup(process, marker, job=None, baseline=None):
+            ownership["baseline"] = baseline
             try:
                 if job is not None:
                     for report in directory.glob("*.json"):
@@ -217,7 +231,7 @@ class TargetCleanupTests(unittest.TestCase):
                         else:
                             self.windows_handles[pid] = windows_process_handle(pid, job)
             finally:
-                cleanup(process, marker, job)
+                cleanup(process, marker, job, baseline)
 
         with mock.patch.object(runner.uuid, "uuid4", return_value=token):
             with mock.patch.object(runner, "kill_process_tree", side_effect=capture_and_cleanup):
@@ -262,9 +276,9 @@ class TargetCleanupTests(unittest.TestCase):
         original = runner.owned_processes
         first = True
 
-        def snapshot_then_fork(marker, deadline):
+        def snapshot_then_fork(marker, deadline, baseline=None):
             nonlocal first
-            owned = original(marker, deadline)
+            owned = original(marker, deadline, baseline)
             if first:
                 first = False
                 (self.latest_directory / "fork-now").touch()
@@ -277,6 +291,78 @@ class TargetCleanupTests(unittest.TestCase):
         daemon = json.loads((directory / "daemon.json").read_text(encoding="utf-8"))
         self.assertNotEqual(daemon["ppid"], daemon["original_parent"])
         self.assertFalse(alive(daemon["pid"]))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux preexisting-process regression")
+    def test_preexisting_nondumpable_process_is_excluded_without_reading_environment(self):
+        control = spawn_fixture("private-sleep", self.directory / "private-control.json")
+        self.controls.append(control)
+        wait_file(self.directory / "private-control.json")
+        environ_path = f"/proc/{control.pid}/environ"
+        self.assertEqual(os.stat(f"/proc/{control.pid}").st_uid, os.getuid())
+        if os.geteuid() != 0:
+            with self.assertRaises(PermissionError):
+                with open(environ_path, "rb"):
+                    pass
+
+        original_open = open
+
+        def refuse_control_environment(path, *args, **kwargs):
+            if str(path) == environ_path:
+                raise AssertionError("a preexisting process must not need environment inspection")
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=refuse_control_environment):
+            status, directory = self.run_target("exit", 10.0)
+        self.assertEqual(status, 0)
+        self.assert_tree_exited(directory)
+        self.assertIsNone(control.poll(), "the preexisting control must remain alive")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process-identity regression")
+    def test_baseline_exclusion_requires_the_same_start_identity(self):
+        control = spawn_fixture("sleep", self.directory / "identity-control.json")
+        self.controls.append(control)
+        wait_file(self.directory / "identity-control.json")
+        deadline = time.monotonic() + 3
+        identity = runner.linux_start_identity(control.pid, deadline)
+        self.assertIsNotNone(identity)
+        baseline = {control.pid: str(int(identity) + 1)}
+        marker = f"PI_MCP_CI_TARGET_{uuid.uuid4().hex}=1".encode("ascii")
+        original_open = open
+
+        def unreadable_environment(path, *args, **kwargs):
+            if str(path) == f"/proc/{control.pid}/environ":
+                raise PermissionError(errno.EACCES, "fixture environment inspection denied")
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=unreadable_environment):
+            with self.assertRaisesRegex(RuntimeError, f"pid={control.pid}, operation=environ, errno={errno.EACCES}"):
+                runner.owned_identity(control.pid, marker, deadline, baseline)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux ownership-inspection regression")
+    def test_new_or_owned_process_inspection_failure_reaps_root(self):
+        for readable_checks in (0, 1):
+            with self.subTest(readable_checks=readable_checks):
+                original_open = open
+                checks = 0
+
+                def unreadable_target_environment(path, *args, **kwargs):
+                    nonlocal checks
+                    report = self.latest_directory / "root.json" if self.latest_directory else None
+                    if report is not None and report.exists():
+                        pid = json.loads(report.read_text(encoding="utf-8"))["pid"]
+                        if str(path) == f"/proc/{pid}/environ":
+                            checks += 1
+                            if checks > readable_checks:
+                                raise PermissionError(errno.EACCES, "fixture environment inspection denied")
+                    return original_open(path, *args, **kwargs)
+
+                with mock.patch("builtins.open", side_effect=unreadable_target_environment):
+                    with self.assertRaisesRegex(RuntimeError, f"operation=environ, errno={errno.EACCES}"):
+                        self.run_target("root", 0.5)
+                root = json.loads((self.latest_directory / "root.json").read_text(encoding="utf-8"))
+                self.assertFalse(alive(root["pid"]))
+                self.assertEqual(checks, readable_checks + 1)
+                self.assertIn("cleanup could not be confirmed", self.log.getvalue())
 
     @unittest.skipIf(os.name == "nt", "Unix ownership inspection regression")
     def test_inspection_failure_reaps_root_and_reports_failure(self):
