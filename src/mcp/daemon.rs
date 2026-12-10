@@ -156,7 +156,7 @@ pub(crate) fn daemon_cli(args: &[OsString], config: EnvConfig) -> i32 {
         }
     };
 
-    match sub.as_ref() {
+    let result = match sub.as_ref() {
         "run" => rt.block_on(cmd_run(config, http_addr)),
         "start" => rt.block_on(cmd_start(config, http_addr)),
         "status" => rt.block_on(cmd_status(config)),
@@ -165,7 +165,9 @@ pub(crate) fn daemon_cli(args: &[OsString], config: EnvConfig) -> i32 {
             eprintln!("pi-mcp: unknown daemon subcommand `{sub}`\n{USAGE}");
             2
         }
-    }
+    };
+    rt.shutdown_timeout(Duration::from_secs(1));
+    result
 }
 
 async fn cmd_run(config: EnvConfig, http_addr: Option<String>) -> i32 {
@@ -174,6 +176,16 @@ async fn cmd_run(config: EnvConfig, http_addr: Option<String>) -> i32 {
         Ok(ep) => ep,
         Err(err) => {
             eprintln!("pi-mcp: cannot prepare daemon endpoint: {err}");
+            return 1;
+        }
+    };
+
+    // Keep startup, stale-socket recovery, and final unlink under one process owner.
+    #[cfg(unix)]
+    let _daemon_lock = match acquire_unix_daemon_lock(&endpoint) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("pi-mcp: cannot acquire daemon endpoint ownership: {err}");
             return 1;
         }
     };
@@ -400,6 +412,7 @@ pub(crate) async fn handle_daemon_stream<S>(
         }
     }
 
+    let mcp_session_id = Arc::clone(&server.mcp_session_id);
     let transport = JsonRpcStreamTransport::with_prefetched(reader, write_half, Some(first_line));
     if let Ok(running) = server.serve(transport).await {
         let ct = running.cancellation_token();
@@ -413,6 +426,7 @@ pub(crate) async fn handle_daemon_stream<S>(
             _ = &mut waiting => {}
         }
     }
+    sessions.release_default_reader(&mcp_session_id);
 }
 
 async fn cmd_start(config: EnvConfig, http_addr: Option<String>) -> i32 {
@@ -632,6 +646,37 @@ fn spawn_detached_daemon(http_addr: Option<&str>) -> io::Result<()> {
 
     let _child = cmd.spawn()?;
     Ok(())
+}
+
+/// The lock file stays in place: unlinking it would let another process lock a new inode.
+#[cfg(unix)]
+fn acquire_unix_daemon_lock(endpoint: &OsStr) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+
+    let path = PathBuf::from(endpoint).with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    loop {
+        // SAFETY: the live File owns this descriptor; flock does not retain a pointer.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another daemon owns this endpoint",
+                ));
+            }
+            _ => return Err(err),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1020,4 +1065,61 @@ mod transport {
 #[cfg(all(test, windows))]
 pub(crate) fn current_user_sid() -> io::Result<String> {
     transport::user_sid()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    struct SocketDir(PathBuf);
+
+    impl Drop for SocketDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn unix_daemon_lock_serializes_stale_socket_recovery() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = SocketDir(
+            std::env::temp_dir().join(format!("pi-mcp-o-{:x}-{nonce:x}", std::process::id())),
+        );
+        std::fs::create_dir(&dir.0).expect("test directory");
+        let endpoint = dir.0.join("daemon.sock").into_os_string();
+        let stale = std::os::unix::net::UnixListener::bind(&endpoint).expect("old socket");
+        drop(stale);
+
+        let owner = acquire_unix_daemon_lock(&endpoint).expect("first startup owns endpoint");
+        cleanup_stale_unix_socket(&endpoint).await;
+        let mut listener = transport::Listener::bind(&endpoint).expect("replacement socket");
+        let socket_inode = std::fs::metadata(&endpoint).expect("socket metadata").ino();
+
+        let competing_endpoint = endpoint.clone();
+        let competing = std::thread::spawn(move || acquire_unix_daemon_lock(&competing_endpoint))
+            .join()
+            .expect("competing startup")
+            .expect_err("second startup must stop before removing a live socket");
+        assert_eq!(competing.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(
+            std::fs::metadata(&endpoint).expect("same socket").ino(),
+            socket_inode
+        );
+        let client = transport::connect(&endpoint)
+            .await
+            .expect("first daemon reachable");
+        let accepted = listener.accept().await.expect("first daemon accepts");
+        drop((client, accepted, listener, owner));
+
+        // A crashed owner also closes its descriptor; the next owner can recover its socket.
+        let next_owner = acquire_unix_daemon_lock(&endpoint).expect("ownership released");
+        cleanup_stale_unix_socket(&endpoint).await;
+        let recovered = transport::Listener::bind(&endpoint).expect("next startup recovers");
+        drop((recovered, next_owner));
+        assert!(PathBuf::from(&endpoint).with_extension("lock").exists());
+    }
 }

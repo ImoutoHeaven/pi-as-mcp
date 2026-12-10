@@ -67,6 +67,11 @@ fn setup_managed_docs(tmp: &TempDir) -> (PathBuf, PathBuf) {
         .join("pi-coding-agent")
         .join("docs");
     fs::create_dir_all(&docs_dir).expect("create docs dir");
+    fs::write(
+        docs_dir.parent().unwrap().join("package.json"),
+        r#"{"name":"@earendil-works/pi-coding-agent","version":"1.8.0"}"#,
+    )
+    .expect("write package version");
     fs::write(install_dir.join("current-version"), "1.8.0\n").expect("write current-version");
     fs::write(docs_dir.join("cli.md"), "# Pi CLI\n").expect("write cli.md");
     fs::write(docs_dir.join("rpc-commands.md"), "# RPC Commands\n").expect("write rpc-commands.md");
@@ -217,6 +222,22 @@ fn decode_mcp_header_value_supports_plain_and_base64() {
 }
 
 #[test]
+fn zero_list_budgets_do_not_report_an_empty_directory() {
+    let tmp = TempDir::new("zero-list-budget");
+    fs::write(tmp.path().join("notes.txt"), "ordinary notes").expect("non-empty directory");
+    for (depth, max_entries, truncated) in [(0, 10, false), (1, 0, true)] {
+        let result = crate::harness::config_list(tmp.path(), None, Some(depth), Some(max_entries))
+            .expect("zero budget is accepted");
+        assert!(result.entries.is_empty());
+        assert_eq!(result.truncated, truncated);
+        let rendered = render::render_config_list(&result);
+        assert!(rendered.starts_with("No entries returned."));
+        assert!(!rendered.contains("Empty directory."));
+        assert_eq!(rendered.contains("[listing truncated;"), truncated);
+    }
+}
+
+#[test]
 fn render_outputs_are_concise_and_accurate() {
     let cli_out = CliOutput {
         exit_code: Some(0),
@@ -276,7 +297,7 @@ fn render_outputs_are_concise_and_accurate() {
         expires_at: std::time::Instant::now(),
         expires_at_epoch_ms: 0,
     };
-    let rpc_out = crate::session::RpcCallOutput {
+    let mut rpc_out = crate::session::RpcCallOutput {
         session_id: "pi-1".to_string(),
         handle: "pi-1.r1".to_string(),
         name: Some("dev".to_string()),
@@ -296,6 +317,44 @@ fn render_outputs_are_concise_and_accurate() {
     assert!(rpc_rendered.contains("[resumed after update]"));
     assert!(rpc_rendered.contains("[ui_request id=ui-7 method=confirm title=\"Approve?\"]"));
     assert!(rpc_rendered.contains("partial text"));
+
+    rpc_out.dropped_before_cursor = true;
+    rpc_out.text.clear();
+    let loss_notice = "[output incomplete: some events were dropped]";
+    assert!(render::render_rpc_output(&rpc_out).contains(loss_notice));
+
+    let start_out = crate::session::StartSessionOutput {
+        session_id: "pi-1".to_string(),
+        handle: "pi-1.r1".to_string(),
+        name: None,
+        state: SessionState::Idle,
+        model: None,
+        thinking_level: None,
+        pi_session_id: None,
+        session_file: None,
+        pending_ui: vec![],
+        output: Some(String::new()),
+        truncated: true,
+        dropped_before_cursor: true,
+        disposition: None,
+    };
+    assert!(render::render_start_session(&start_out).contains(loss_notice));
+
+    let close_out = crate::session::CloseSessionOutput {
+        session_id: "pi-1".to_string(),
+        name: None,
+        state: SessionState::Exited,
+        was_suspended: false,
+        exit_code: Some(0),
+        exit_signal: None,
+        discarded_queued: 0,
+        output: String::new(),
+        truncated: true,
+        dropped_before_cursor: true,
+    };
+    for action in ["close", "kill"] {
+        assert!(render::render_close_session(action, &close_out).contains(loss_notice));
+    }
 }
 
 #[tokio::test]
@@ -378,6 +437,54 @@ async fn http_healthz_auth_version_isolation_resources_and_sep3415_events() {
             .is_object(),
         "2026-07-28 discover must advertise events capability: {discover_json}"
     );
+
+    let legacy_meta = json!({
+        "io.modelcontextprotocol/protocolVersion":"2025-11-25",
+        "io.modelcontextprotocol/clientCapabilities":{}
+    });
+    let legacy_discover = post_mcp_req(
+        Some(token),
+        Some("2025-11-25"),
+        Some("server/discover"),
+        None,
+        "application/json, text/event-stream",
+        None,
+        &json!({"jsonrpc":"2.0","id":2,"method":"server/discover",
+            "params":{"_meta":legacy_meta}}),
+    );
+    let (_, _, body) = send_http_request(addr, legacy_discover).await;
+    let legacy_discovered = parse_json_or_sse(&body);
+    assert!(
+        legacy_discovered["result"].is_object(),
+        "{legacy_discovered}"
+    );
+    assert!(
+        legacy_discovered.get("error").is_none(),
+        "{legacy_discovered}"
+    );
+    assert!(
+        legacy_discovered["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/events"]
+            .is_null(),
+        "{legacy_discovered}"
+    );
+    for (index, method) in ["events/list", "events/poll", "events/stream"]
+        .iter()
+        .enumerate()
+    {
+        let request = post_mcp_req(
+            Some(token),
+            Some("2025-11-25"),
+            Some(method),
+            None,
+            "application/json, text/event-stream",
+            None,
+            &json!({"jsonrpc":"2.0","id":3+index,"method":method,
+                "params":{"name":"pi.turn_settled","_meta":legacy_meta}}),
+        );
+        let (_, _, body) = send_http_request(addr, request).await;
+        let response = parse_json_or_sse(&body);
+        assert_eq!(response["error"]["code"], -32601, "{response}");
+    }
 
     // 4. Legacy 2025-11-25 initialize has ZERO 2026-07-28 events capability and rejects events/list with -32601.
     let init_req = post_mcp_req(
@@ -562,7 +669,7 @@ async fn http_healthz_auth_version_isolation_resources_and_sep3415_events() {
     let (status, _, _) = send_http_request(addr, no_sse_stream).await;
     assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
 
-    // 8. Resources: list, read pi://docs, read pi://docs/cli.md, unknown -> -32002.
+    // 8. Unknown resources return -32602 in 2026 and -32002 in legacy sessions.
     let list_res_req = post_mcp_req(
         Some(token),
         Some("2026-07-28"),
@@ -798,8 +905,11 @@ async fn stdio_events_stream_delivers_active_and_live_event_with_subscription_id
         json!(77)
     );
 
-    drop(client_write);
-    let _ = tokio::time::timeout(Duration::from_secs(3), serve_task).await;
+    client_write.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), serve_task)
+        .await
+        .expect("event stream closes after stdio EOF")
+        .unwrap();
 }
 
 fn find_node() -> Option<PathBuf> {
@@ -967,6 +1077,400 @@ rl.on("line", (line) => {{
     assert!(rpc_out.resumed_after_update);
 
     server.sessions.shutdown_all().await;
+}
+
+async fn next_stdio_json<R: tokio::io::AsyncBufRead + Unpin>(
+    lines: &mut tokio::io::Lines<R>,
+) -> Value {
+    let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("MCP response timeout")
+        .expect("read MCP response")
+        .expect("MCP response before EOF");
+    serde_json::from_str(&line).expect("JSON-RPC response")
+}
+
+async fn call_stdio<W, R>(
+    writer: &mut W,
+    lines: &mut tokio::io::Lines<R>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    writer
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let response = next_stdio_json(lines).await;
+    assert_eq!(response["id"], id, "{response}");
+    response
+}
+
+#[tokio::test]
+async fn transport_preserves_partial_frame_when_receive_is_cancelled() {
+    use rmcp::transport::Transport;
+
+    let (mut client, server) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(server);
+    let mut transport = JsonRpcStreamTransport::new(read, write);
+    client
+        .write_all(br#"{"jsonrpc":"2.0","id":7,"method":"ping","#)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), transport.receive())
+            .await
+            .is_err()
+    );
+
+    let response = serde_json::from_value(json!({"jsonrpc":"2.0","id":6,"result":{}})).unwrap();
+    transport.send(response).await.unwrap();
+    client.write_all(b"\"params\":{}}\n").await.unwrap();
+    client.shutdown().await.unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(1), transport.receive())
+        .await
+        .expect("partial frame resumed")
+        .expect("whole frame");
+    assert_eq!(serde_json::to_value(request).unwrap()["id"], 7);
+    assert!(transport.receive().await.is_none());
+}
+
+#[tokio::test]
+async fn transport_close_cancels_a_backpressured_writer() {
+    use rmcp::transport::Transport;
+
+    let (_client, server) = tokio::io::duplex(64);
+    let (read, write) = tokio::io::split(server);
+    let mut transport = JsonRpcStreamTransport::new(read, write);
+    let response = serde_json::from_value(json!({
+        "jsonrpc":"2.0","id":1,
+        "result":{"content":[{"type":"text","text":"normal result ".repeat(512)}]}
+    }))
+    .unwrap();
+    let mut sending = tokio::spawn(transport.send(response));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut sending)
+            .await
+            .is_err(),
+        "the unread output pipe must apply backpressure"
+    );
+    tokio::time::timeout(Duration::from_secs(1), transport.close())
+        .await
+        .expect("close must not wait for the output reader")
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), sending)
+        .await
+        .expect("blocked writer cancelled")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn legacy_inline_discover_hides_events_over_stdio() {
+    let tmp = TempDir::new("legacy-discover");
+    let server = make_test_server(tmp.path().to_path_buf(), None);
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(server_io);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(JsonRpcStreamTransport::new(read, write))
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap();
+    });
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion":"2025-11-25",
+        "io.modelcontextprotocol/clientCapabilities":{}
+    });
+    let discovered = call_stdio(
+        &mut write,
+        &mut lines,
+        1,
+        "server/discover",
+        json!({"_meta":meta}),
+    )
+    .await;
+    assert!(discovered["result"].is_object(), "{discovered}");
+    assert!(discovered.get("error").is_none(), "{discovered}");
+    assert!(
+        discovered["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/events"]
+            .is_null(),
+        "{discovered}"
+    );
+    for (index, method) in ["events/list", "events/poll", "events/stream"]
+        .iter()
+        .enumerate()
+    {
+        let response = call_stdio(
+            &mut write,
+            &mut lines,
+            2 + index as u64,
+            method,
+            json!({"name":"pi.turn_settled","_meta":meta}),
+        )
+        .await;
+        assert_eq!(response["error"]["code"], -32601, "{response}");
+    }
+    write.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), serving)
+        .await
+        .expect("legacy stdio shutdown")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_wire_poll_preserves_output_and_typed_results_are_visible() {
+    let node = find_node().expect("node is required for mock Pi tests");
+    let tmp = TempDir::new("cancelled-poll");
+    let script = tmp.path().join("pi.mjs");
+    fs::write(&script, r#"
+import readline from "node:readline";
+import fs from "node:fs";
+let streaming = false;
+let model = {provider:"mock",id:"original"};
+let sessionFile = "cancel-test.jsonl";
+let pendingMutation;
+const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+const response = (cmd, data) => send({id:cmd.id,type:"response",command:cmd.type,success:true,data});
+readline.createInterface({input:process.stdin}).on("line", line => {
+  const cmd = JSON.parse(line);
+  switch (cmd.type) {
+    case "get_state":
+      response(cmd, {isStreaming:streaming,isCompacting:false,pendingMessageCount:0,
+        sessionId:"cancel-test",sessionFile,model,messageCount:0});
+      break;
+    case "set_model":
+      model = {provider:cmd.provider,id:cmd.modelId};
+      pendingMutation = [cmd, model];
+      fs.writeFileSync(new URL("model-ready", import.meta.url), "");
+      break;
+    case "new_session":
+      sessionFile = "after-cancel.jsonl";
+      pendingMutation = [cmd, {cancelled:false}];
+      fs.writeFileSync(new URL("session-ready", import.meta.url), "");
+      break;
+    case "release_mutation":
+      response(...pendingMutation);
+      pendingMutation = undefined;
+      response(cmd, {});
+      break;
+    case "prompt":
+      streaming = true;
+      response(cmd, {disposition:"started"});
+      send({type:"agent_start"});
+      break;
+    case "finish":
+      send({type:"message_update",assistantMessageEvent:{type:"text_delta",delta:"kept-output"}});
+      send({type:"message_end",message:{role:"assistant",content:[{type:"text",text:"kept-output"}],stopReason:"stop"}});
+      streaming = false;
+      response(cmd, {});
+      send({type:"agent_settled",aborted:false});
+      break;
+    case "clear_queue":
+      response(cmd, {steering:["queued-message"],followUp:["follow-up-message"]});
+      break;
+    case "compact":
+      send({type:"compaction_start"});
+      send({type:"compaction_end",aborted:false});
+      response(cmd, {summary:"compacted-result",tokensBefore:321});
+      break;
+    default: response(cmd, {});
+  }
+}).on("close", () => process.exit(0));
+"#).unwrap();
+    let command = PiCommand {
+        program: node,
+        prefix_args: vec![script.as_os_str().to_owned()],
+        extra_env: vec![],
+        display_path: script,
+    };
+    let server = make_test_server(tmp.path().to_path_buf(), Some(command));
+    let sessions = Arc::clone(&server.sessions);
+    sessions
+        .start_session(
+            "test-stdio",
+            crate::session::StartSessionRequest {
+                name: Some("worker".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (client, server_io) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(server_io);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(JsonRpcStreamTransport::new(read, write))
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap();
+    });
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let initialized = call_stdio(
+        &mut write,
+        &mut lines,
+        1,
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":"cancel-test","version":"1"}}),
+    )
+    .await;
+    assert!(initialized.get("result").is_some(), "{initialized}");
+    write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    let prompt = call_stdio(
+        &mut write,
+        &mut lines,
+        2,
+        "tools/call",
+        json!({"name":"pi_rpc","arguments":{"session":"worker","action":"prompt",
+            "message":"begin","waitMs":0}}),
+    )
+    .await;
+    assert_ne!(prompt["result"]["isError"], true, "{prompt}");
+    let pending = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"pi_rpc","arguments":{"session":"worker","action":"poll","waitMs":1000}}});
+    write
+        .write_all(format!("{pending}\n").as_bytes())
+        .await
+        .unwrap();
+    let cancelled = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":3,"reason":"caller stopped waiting"}});
+    write
+        .write_all(format!("{cancelled}\n").as_bytes())
+        .await
+        .unwrap();
+    call_stdio(&mut write, &mut lines, 4, "ping", json!({})).await;
+    call_stdio(
+        &mut write,
+        &mut lines,
+        5,
+        "tools/call",
+        json!({"name":"pi_rpc","arguments":{"session":"worker","action":"raw_rpc",
+            "payload":{"type":"finish"}}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let polled = call_stdio(
+        &mut write,
+        &mut lines,
+        6,
+        "tools/call",
+        json!({"name":"pi_rpc","arguments":{"session":"worker","action":"poll","waitMs":0}}),
+    )
+    .await;
+    assert!(polled.to_string().contains("kept-output"), "{polled}");
+    let cleared = call_stdio(
+        &mut write,
+        &mut lines,
+        7,
+        "tools/call",
+        json!({"name":"pi_rpc","arguments":{"session":"worker","action":"clear_queue"}}),
+    )
+    .await;
+    let text = cleared.to_string();
+    assert!(
+        text.contains("queued-message") && text.contains("follow-up-message"),
+        "{cleared}"
+    );
+    assert!(cleared["result"].get("structuredContent").is_none());
+    let compacted = call_stdio(
+        &mut write,
+        &mut lines,
+        8,
+        "tools/call",
+        json!({"name":"pi_rpc","arguments":{"session":"worker","action":"compact","waitMs":1000}}),
+    )
+    .await;
+    assert!(
+        compacted.to_string().contains("compacted-result"),
+        "{compacted}"
+    );
+    assert!(compacted.to_string().contains("321"), "{compacted}");
+    assert!(compacted["result"].get("structuredContent").is_none());
+
+    // Cancellation removes the MCP reply, while admitted non-cursor mutations must
+    // still finish their local model update or session-file refresh.
+    for (id, arguments, marker) in [
+        (
+            9,
+            json!({"session":"worker","action":"set_model","provider":"mock","modelId":"after-cancel"}),
+            "model-ready",
+        ),
+        (
+            12,
+            json!({"session":"worker","action":"raw_rpc","payload":{"type":"new_session"}}),
+            "session-ready",
+        ),
+    ] {
+        let mutation = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"pi_rpc","arguments":arguments}});
+        write
+            .write_all(format!("{mutation}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !tmp.path().join(marker).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Pi receives mutation before cancellation");
+        let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+            "params":{"requestId":id,"reason":"caller stopped waiting"}});
+        write
+            .write_all(format!("{cancel}\n").as_bytes())
+            .await
+            .unwrap();
+        call_stdio(&mut write, &mut lines, id + 1, "ping", json!({})).await;
+        call_stdio(
+            &mut write,
+            &mut lines,
+            id + 2,
+            "tools/call",
+            json!({"name":"pi_rpc","arguments":{"session":"worker","action":"raw_rpc",
+                "payload":{"type":"release_mutation"}}}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let summaries =
+                    sessions.list_sessions(crate::session::SessionStateFilter::All, None);
+                let synced = if marker == "model-ready" {
+                    summaries[0].model.as_deref() == Some("mock/after-cancel")
+                } else {
+                    summaries[0].session_file.as_deref() == Some("after-cancel.jsonl")
+                };
+                if synced {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled mutation still synchronizes local metadata");
+    }
+    write.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), serving)
+        .await
+        .unwrap()
+        .unwrap();
+    sessions.shutdown_all().await;
 }
 
 #[tokio::test]

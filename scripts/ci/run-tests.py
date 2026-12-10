@@ -2,12 +2,16 @@
 """Build and run every test binary and doc-test serially with per-target timeouts.
 
 Each `profile.test` binary from `cargo test --locked --no-run --message-format=json`
-runs in its own session or Windows process group so a timeout kills the whole
-child process tree. All binaries and `cargo test --locked --doc` run even after
-an earlier failure so `ci-test.log` records every failing target in one pass.
+runs with a unique inherited ownership marker. Unix cleanup includes detached and
+reparented descendants; Windows targets belong to a kill-on-close Job. All binaries and
+`cargo test --locked --doc` run even after
+an earlier test failure so `ci-test.log` records every failing target in one pass.
+Unconfirmed process cleanup stops the runner before another target can start.
 """
 
 import argparse
+import contextlib
+import errno
 import json
 import os
 import re
@@ -15,8 +19,12 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
+
+sys.dont_write_bytecode = True
 
 LOG_NAME = "ci-test.log"
+CLEANUP_TIMEOUT = 10.0
 
 
 def say(line, handle):
@@ -59,33 +67,197 @@ def test_executables(handle):
     return executables
 
 
-def kill_process_tree(process):
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    else:
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except OSError:
-            pass
+def cleanup_time_left(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("target process cleanup deadline expired")
+    return remaining
+
+
+def process_exists(pid):
     try:
-        process.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def ps_output(arguments, deadline, pid=None):
+    # Apple's ps.1 specifies -E for launch environment and -ww for unlimited width.
+    # Raw command/environment output stays in memory and is never logged.
+    try:
+        result = subprocess.run(
+            ["ps", *arguments],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=dict(os.environ, LC_ALL="C"),
+            timeout=min(1.0, cleanup_time_left(deadline)),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("process ownership inspection failed") from None
+    if result.returncode != 0:
+        if pid is not None and result.returncode == 1 and not process_exists(pid):
+            return None
+        raise RuntimeError("process ownership inspection failed")
+    return result.stdout
+
+
+def candidate_pids(deadline):
+    if sys.platform.startswith("linux"):
+        found = []
+        try:
+            with os.scandir("/proc") as entries:
+                for entry in entries:
+                    cleanup_time_left(deadline)
+                    if not entry.name.isdecimal():
+                        continue
+                    try:
+                        if entry.stat().st_uid == os.getuid():
+                            found.append(int(entry.name))
+                    except (FileNotFoundError, ProcessLookupError, PermissionError):
+                        continue
+        except OSError:
+            raise RuntimeError("cannot enumerate processes for target cleanup") from None
+        return found
+    output = ps_output(["-x", "-U", str(os.getuid()), "-o", "pid="], deadline)
+    try:
+        return [int(value) for value in output.split()]
+    except ValueError:
+        raise RuntimeError("invalid process metadata during target cleanup") from None
+
+
+def owned_identity(pid, marker, deadline):
+    cleanup_time_left(deadline)
+    if pid == os.getpid():
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as source:
+                before = source.read().rsplit(")", 1)[1].split()
+            if before[0] == "Z":
+                return None
+            with open(f"/proc/{pid}/environ", "rb") as source:
+                belongs = marker in source.read().split(b"\0")
+            if not belongs:
+                return None
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as source:
+                after = source.read().rsplit(")", 1)[1].split()
+            if after[0] == "Z" or before[19] != after[19]:
+                return None
+            return after[19]  # /proc stat field 22: kernel start time in clock ticks.
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ESRCH):
+                return None
+            raise RuntimeError("cannot inspect process ownership") from None
+        except (IndexError, ValueError):
+            raise RuntimeError("invalid process metadata during target cleanup") from None
+    output = ps_output(
+        ["-Eww", "-x", "-p", str(pid), "-o", "lstart=,state=,command="],
+        deadline,
+        pid,
+    )
+    if output is None:
+        return None
+    # LC_ALL=C makes lstart five fields; maxsplit leaves multiline argv/env intact.
+    parts = output.split(None, 6)
+    if len(parts) >= 6 and b"Z" in parts[5]:
+        return None
+    if len(parts) != 7:
+        if not process_exists(pid):
+            return None
+        raise RuntimeError("invalid process metadata during target cleanup")
+    if re.search(rb"(?:^|\s)" + re.escape(marker) + rb"(?=\s|$)", parts[6]):
+        return b" ".join(parts[:5])
+    return None
+
+
+def owned_processes(marker, deadline):
+    found = {}
+    for pid in candidate_pids(deadline):
+        identity = owned_identity(pid, marker, deadline)
+        if identity is not None:
+            found[pid] = identity
+    return found
+
+
+def kill_owned(pid, identity, marker, deadline):
+    pidfd = None
+    try:
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            try:
+                pidfd = os.pidfd_open(pid)
+            except OSError as error:
+                if error.errno not in (errno.ENOSYS, errno.EINVAL):
+                    raise
+        # Never signal from a saved PID alone. On Linux pidfd also binds the signal
+        # to this process; other Unix hosts recheck both launch identity and marker.
+        if owned_identity(pid, marker, deadline) != identity:
+            return
+        if pidfd is not None:
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+def kill_process_tree(process, marker, job=None):
+    deadline = time.monotonic() + CLEANUP_TIMEOUT
+    try:
+        if os.name == "nt":
+            if job is None:
+                raise RuntimeError("Windows target has no owning Job")
+            job.terminate_and_wait(cleanup_time_left(deadline))
+        else:
+            empty_scans = 0
+            while True:
+                process.poll()  # Reap the known root before checking for convergence.
+                owned = owned_processes(marker, deadline)
+                if not owned and process.returncode is not None:
+                    empty_scans += 1
+                    if empty_scans == 2:
+                        return
+                else:
+                    empty_scans = 0
+                    # Capture descendants before terminating the root. Repeated discovery
+                    # catches new forks and daemons already reparented out of its tree.
+                    for pid in sorted(owned, key=lambda pid: pid == process.pid):
+                        kill_owned(pid, owned[pid], marker, deadline)
+                    if process.poll() is None:
+                        process.kill()
+                time.sleep(min(0.02, cleanup_time_left(deadline)))
+    finally:
+        # Inspection failure must still terminate/reap the known Popen root. Do not
+        # continue to another target when descendant cleanup could not be confirmed.
+        if process.poll() is None:
+            process.kill()
+        try:
+            process.wait(timeout=max(0.1, min(1.0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("test root did not exit after target cleanup") from None
 
 
 def run_target(command, timeout, env, log_path, handle):
     say(f"$ {' '.join(command)}", handle)
-    started = time.time()
+    started = time.monotonic()
     child_env = dict(os.environ, **env)
-    # CREATE_NEW_PROCESS_GROUP (0x200) isolates tree termination on Windows;
-    # start_new_session creates a dedicated Unix process group.
-    creationflags = 0x00000200 if os.name == "nt" else 0
-    with open(log_path, "w", encoding="utf-8", errors="replace") as output:
+    # A unique variable name preserves any outer runner's ownership on nested runs.
+    # Only the target inherits this marker; this runner and its ps helpers do not.
+    marker_name = f"PI_MCP_CI_TARGET_{uuid.uuid4().hex}"
+    child_env[marker_name] = "1"
+    marker = f"{marker_name}=1".encode("ascii")
+    if os.name == "nt":
+        from windows_job import WindowsJob
+
+        owner = WindowsJob()
+    else:
+        owner = contextlib.nullcontext()
+    with owner as job, open(log_path, "w", encoding="utf-8", errors="replace") as output:
+        creationflags = 0x00000200 | job.creationflags if job is not None else 0
         process = subprocess.Popen(
             command,
             stdout=output,
@@ -94,16 +266,24 @@ def run_target(command, timeout, env, log_path, handle):
             start_new_session=(os.name != "nt"),
             creationflags=creationflags,
         )
+        status = None
         try:
+            if job is not None:
+                job.attach_and_resume(process.pid)
             status = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            status = None
-            kill_process_tree(process)
+            pass
+        finally:
+            try:
+                kill_process_tree(process, marker, job)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                say("FAIL: target process cleanup could not be confirmed", handle)
+                raise
     with open(log_path, encoding="utf-8", errors="replace") as output:
         content = output.read().rstrip("\n")
         if content:
             say(content, handle)
-    say(f"exit {status} after {time.time() - started:.1f}s", handle)
+    say(f"exit {status} after {time.monotonic() - started:.1f}s", handle)
     return status
 
 

@@ -12,9 +12,6 @@ use std::time::{Duration, Instant};
 /// Default timeout for initial `pi --mode rpc` startup `get_state` handshake (30 s).
 pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default timeout for a single synchronous RPC command like `get_state` or `set_model` (30 s).
-pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Errors produced by [`crate::rpc::RpcClient`].
 #[derive(Debug)]
 pub enum RpcError {
@@ -484,6 +481,8 @@ pub enum RpcEvent {
     /// Raw Pi session event (`agent_start`, `message_update`, `message_end`, `tool_execution_*`,
     /// `compaction_*`, `bash_execution_update`, `agent_settled`, etc.).
     SessionEvent(Value),
+    /// A prompt, steer, or follow_up command failed, even if its response waiter was dropped.
+    PromptFailed { command: String, error: String },
     /// Authoritative settle confirmed via `get_state` probe.
     TurnSettled {
         aborted: bool,
@@ -506,6 +505,13 @@ pub enum RpcEvent {
     StateUpdated(PiState),
     /// Tracked RPC `bash` command completed.
     BashCompleted {
+        id: String,
+        success: bool,
+        data: Option<Value>,
+        error: Option<String>,
+    },
+    /// Completion of an explicitly requested compaction, independent of its response waiter.
+    CompactionCompleted {
         id: String,
         success: bool,
         data: Option<Value>,

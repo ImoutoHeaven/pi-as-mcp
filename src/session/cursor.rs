@@ -77,6 +77,7 @@ enum LogEntryKind {
     BashOutput,
     UiNotice,
     SystemNotice,
+    OutputGap,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +86,7 @@ struct LogEntry {
     kind: LogEntryKind,
     text: String,
     bytes: usize,
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -101,8 +103,10 @@ pub struct CursorLog {
     total_bytes: usize,
     next_seq: u64,
     readers: HashMap<ReaderKey, ReaderCursor>,
-    active_assistant_text: String,
-    active_thinking_text: String,
+    active_assistant_chars: usize,
+    active_thinking_chars: usize,
+    active_assistant_preview: String,
+    preview_pending_space: bool,
     last_assistant_preview: Option<String>,
 }
 
@@ -121,8 +125,10 @@ impl CursorLog {
             total_bytes: 0,
             next_seq: 1,
             readers: HashMap::new(),
-            active_assistant_text: String::new(),
-            active_thinking_text: String::new(),
+            active_assistant_chars: 0,
+            active_thinking_chars: 0,
+            active_assistant_preview: String::with_capacity(MAX_ASSISTANT_PREVIEW_BYTES + 5),
+            preview_pending_space: false,
             last_assistant_preview: None,
         }
     }
@@ -163,6 +169,13 @@ impl CursorLog {
         self.readers.entry(reader).or_default();
     }
 
+    /// Release a disconnected MCP client's default cursor, preserving explicit readers.
+    pub fn release_default_reader(&mut self, mcp_session_id: &str) {
+        self.readers.remove(&ReaderKey::Default {
+            mcp_session: mcp_session_id.to_string(),
+        });
+    }
+
     /// Returns whether `reader` has any unseen entries in the ring buffer.
     pub fn has_unseen(&self, reader: &ReaderKey) -> bool {
         let last_seq = self.readers.get(reader).map_or(0, |c| c.last_seq);
@@ -183,8 +196,10 @@ impl CursorLog {
                     .and_then(Value::as_str)
                     == Some("assistant")
                 {
-                    self.active_assistant_text.clear();
-                    self.active_thinking_text.clear();
+                    self.active_assistant_chars = 0;
+                    self.active_thinking_chars = 0;
+                    self.active_assistant_preview.clear();
+                    self.preview_pending_space = false;
                 }
             }
             "message_update" => {
@@ -195,7 +210,13 @@ impl CursorLog {
                             if let Some(delta) = ame.get("delta").and_then(Value::as_str)
                                 && !delta.is_empty()
                             {
-                                self.active_assistant_text.push_str(delta);
+                                self.active_assistant_chars += delta.chars().count();
+                                push_preview_chunk(
+                                    &mut self.active_assistant_preview,
+                                    &mut self.preview_pending_space,
+                                    delta,
+                                    MAX_ASSISTANT_PREVIEW_BYTES,
+                                );
                                 self.push_entry(LogEntryKind::AssistantText, delta.to_string());
                             }
                         }
@@ -203,7 +224,7 @@ impl CursorLog {
                             if let Some(delta) = ame.get("delta").and_then(Value::as_str)
                                 && !delta.is_empty()
                             {
-                                self.active_thinking_text.push_str(delta);
+                                self.active_thinking_chars += delta.chars().count();
                                 self.push_entry(LogEntryKind::Thinking, delta.to_string());
                             }
                         }
@@ -222,14 +243,14 @@ impl CursorLog {
                     let (full_text, full_thinking) = extract_assistant_content(msg);
 
                     // Deduplicate assistant text against streamed `text_delta` chunks.
-                    if let Some(suffix) = unemitted_suffix(&full_text, &self.active_assistant_text)
+                    if let Some(suffix) = unemitted_suffix(&full_text, self.active_assistant_chars)
                     {
                         self.push_entry(LogEntryKind::AssistantText, suffix.to_string());
                     }
 
                     // Deduplicate thinking text against streamed `thinking_delta` chunks.
                     if let Some(suffix) =
-                        unemitted_suffix(&full_thinking, &self.active_thinking_text)
+                        unemitted_suffix(&full_thinking, self.active_thinking_chars)
                     {
                         self.push_entry(LogEntryKind::Thinking, suffix.to_string());
                     }
@@ -237,7 +258,7 @@ impl CursorLog {
                     let preview_source = if !full_text.is_empty() {
                         full_text.as_str()
                     } else {
-                        self.active_assistant_text.as_str()
+                        self.active_assistant_preview.as_str()
                     };
                     let trimmed = preview_source.trim();
                     if !trimmed.is_empty() {
@@ -245,8 +266,10 @@ impl CursorLog {
                             Some(compact_preview(trimmed, MAX_ASSISTANT_PREVIEW_BYTES));
                     }
 
-                    self.active_assistant_text.clear();
-                    self.active_thinking_text.clear();
+                    self.active_assistant_chars = 0;
+                    self.active_thinking_chars = 0;
+                    self.active_assistant_preview.clear();
+                    self.preview_pending_space = false;
                 }
             }
             "tool_execution_start" => {
@@ -372,31 +395,88 @@ impl CursorLog {
         }
     }
 
+    /// Record the final compact result so callers that timed out can retrieve it with `poll`.
+    pub fn push_compaction_completed(
+        &mut self,
+        success: bool,
+        data: Option<&Value>,
+        error: Option<&str>,
+    ) {
+        let text = if let Some(error) = error {
+            format!("[compact error] {error}")
+        } else if !success {
+            "[compact error] operation failed".to_string()
+        } else if let Some(data) = data {
+            let detail = serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());
+            format!("[compact completed]\n{detail}")
+        } else {
+            "[compact completed]".to_string()
+        };
+        self.push_entry(LogEntryKind::SystemNotice, text);
+    }
+
+    /// Record events lost before reaching this bounded log, preserving a per-reader gap marker.
+    pub fn push_gap(&mut self, skipped_events: u64) {
+        if skipped_events == 0 {
+            return;
+        }
+        self.push_entry(
+            LogEntryKind::OutputGap,
+            format!(
+                "[output gap] {skipped_events} Pi events were skipped before buffering; output may be incomplete."
+            ),
+        );
+    }
+
+    /// Preserve a rejected prompt-like command for callers that returned before its ACK.
+    pub fn push_prompt_failed(&mut self, command: &str, error: &str) {
+        self.push_entry(
+            LogEntryKind::SystemNotice,
+            format!("[{command} error] {error}"),
+        );
+    }
+
     /// Phase 1 of admission-first delivery: format the unseen slice for `reader` without
     /// advancing the reader's cursor. Call [`Self::commit_cursor`] only once the response is
     /// ready to return.
     pub fn peek_slice(&self, reader: &ReaderKey, opts: ReadOptions) -> PeekedSlice {
+        self.peek_slice_from_seq(reader, opts, 0)
+    }
+
+    /// Read after a local prompt boundary without committing the shared reader. A concurrent
+    /// reader advance remains authoritative, so previously delivered entries are not replayed.
+    pub fn peek_slice_from_seq(
+        &self,
+        reader: &ReaderKey,
+        opts: ReadOptions,
+        boundary: u64,
+    ) -> PeekedSlice {
         let start_after = if opts.from_start {
             0
         } else {
             self.readers.get(reader).map_or(0, |c| c.last_seq)
-        };
+        }
+        .max(boundary);
 
-        let dropped_before_cursor = match self.oldest_seq() {
-            Some(oldest) => start_after > 0 && start_after.saturating_add(1) < oldest,
+        let mut dropped_before_cursor = match self.oldest_seq() {
+            Some(oldest) => start_after.saturating_add(1) < oldest,
             None => false,
         };
 
         let mut rendered = String::new();
+        let mut entry_truncated = false;
         let mut prev_kind: Option<LogEntryKind> = None;
         let mut next_seq = start_after;
 
         let idx = self.entries.partition_point(|e| e.seq <= start_after);
         for entry in self.entries.range(idx..) {
             next_seq = entry.seq;
+            dropped_before_cursor |= entry.kind == LogEntryKind::OutputGap;
             if entry.kind == LogEntryKind::Thinking && !opts.include_thinking {
                 continue;
             }
+
+            entry_truncated |= entry.truncated;
 
             // Seamless concatenation for contiguous streaming chunks of the same stream kind;
             // newline separation between distinct blocks.
@@ -427,7 +507,7 @@ impl CursorLog {
 
         PeekedSlice {
             text,
-            truncated,
+            truncated: truncated || entry_truncated,
             dropped_before_cursor,
             next_seq,
             raw_bytes,
@@ -448,9 +528,11 @@ impl CursorLog {
         }
         let mut text = text;
         let max_payload = self.max_bytes.saturating_sub(ENTRY_OVERHEAD_BYTES).max(64);
-        if text.len() > max_payload {
+        let truncated = text.len() > max_payload;
+        if truncated {
             let cut = text.floor_char_boundary(max_payload);
-            text.truncate(cut);
+            // Release the original allocation instead of retaining it behind a shorter length.
+            text = text[..cut].to_owned();
         }
         let bytes = text.len().saturating_add(ENTRY_OVERHEAD_BYTES);
         while self.total_bytes.saturating_add(bytes) > self.max_bytes {
@@ -468,6 +550,7 @@ impl CursorLog {
             kind,
             text,
             bytes,
+            truncated,
         });
     }
 }
@@ -526,21 +609,9 @@ pub fn truncate_utf8(text: &str, max_bytes: usize, mode: TruncateMode) -> (Strin
     }
 }
 
-fn unemitted_suffix<'a>(full: &'a str, emitted: &str) -> Option<&'a str> {
-    if full.is_empty() {
-        return None;
-    }
-    if emitted.is_empty() {
-        return Some(full);
-    }
-    if let Some(rest) = full.strip_prefix(emitted) {
-        return (!rest.is_empty()).then_some(rest);
-    }
-    let emitted_chars = emitted.chars().count();
-    let mut iter = full.char_indices();
-    let byte_offset = iter.nth(emitted_chars).map(|(idx, _)| idx)?;
-    let rest = &full[byte_offset..];
-    (!rest.is_empty()).then_some(rest)
+fn unemitted_suffix(full: &str, emitted_chars: usize) -> Option<&str> {
+    let (offset, _) = full.char_indices().nth(emitted_chars)?;
+    Some(&full[offset..])
 }
 
 fn extract_assistant_content(msg: &Value) -> (String, String) {
@@ -578,13 +649,38 @@ fn extract_assistant_content(msg: &Value) -> (String, String) {
     (text, thinking)
 }
 
-fn compact_preview(text: &str, max_bytes: usize) -> String {
-    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single_line.len() <= max_bytes {
-        return single_line;
+fn push_preview_chunk(
+    preview: &mut String,
+    pending_space: &mut bool,
+    text: &str,
+    max_bytes: usize,
+) {
+    // Keep at most one separator and one UTF-8 scalar past the budget to detect truncation.
+    for ch in text.chars() {
+        if preview.len() > max_bytes {
+            break;
+        }
+        if ch.is_whitespace() {
+            *pending_space = !preview.is_empty();
+        } else {
+            if *pending_space {
+                preview.push(' ');
+                *pending_space = false;
+            }
+            preview.push(ch);
+        }
     }
-    let cut = single_line.floor_char_boundary(max_bytes.saturating_sub(3));
-    format!("{}...", &single_line[..cut])
+}
+
+fn compact_preview(text: &str, max_bytes: usize) -> String {
+    let mut preview = String::with_capacity(max_bytes.saturating_add(5));
+    let mut pending_space = false;
+    push_preview_chunk(&mut preview, &mut pending_space, text, max_bytes);
+    if preview.len() > max_bytes {
+        preview.truncate(preview.floor_char_boundary(max_bytes.saturating_sub(3)));
+        preview.push_str("...");
+    }
+    preview
 }
 
 fn compact_json_summary(val: &Value, max_bytes: usize) -> String {
@@ -721,6 +817,354 @@ mod tests {
         // Independent explicit reader still sees line1.
         let exp = log.peek_slice(&explicit_r, ReadOptions::default());
         assert_eq!(exp.text, "line1\n");
+    }
+
+    #[test]
+    fn unicode_deltas_deduplicate_by_character_count_and_reset_each_message() {
+        let mut log = CursorLog::default();
+        let reader = ReaderKey::Explicit {
+            reader_id: "unicode".to_string(),
+        };
+        let options = ReadOptions {
+            include_thinking: true,
+            ..Default::default()
+        };
+        for (kind, delta) in [("thinking_delta", "想🧠"), ("text_delta", "你🙂")] {
+            log.push_session_event(&json!({
+                "type": "message_update",
+                "assistantMessageEvent": {"type": kind, "delta": delta}
+            }));
+        }
+        let first = log.peek_slice(&reader, options);
+        assert_eq!(first.text, "[thinking] 想🧠\n你🙂");
+        log.commit_cursor(reader.clone(), first.next_seq);
+
+        log.push_session_event(&json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "你🙂好!"},
+                    {"type": "thinking", "thinking": "想🧠明"}
+                ]
+            }
+        }));
+        let suffix = log.peek_slice(&reader, options);
+        assert_eq!(suffix.text, "好!\n[thinking] 明");
+        log.commit_cursor(reader.clone(), suffix.next_seq);
+        assert_eq!(log.last_assistant_preview(), Some("你🙂好!"));
+
+        log.push_session_event(&json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "下🙂"}
+        }));
+        log.push_session_event(&json!({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "下🙂次"}]}
+        }));
+        assert_eq!(log.peek_slice(&reader, options).text, "下🙂次");
+    }
+
+    #[test]
+    fn long_stream_keeps_only_bounded_preview_and_character_counts() {
+        let mut log = CursorLog::new(512);
+        let preview_capacity = log.active_assistant_preview.capacity();
+        let chunk = "文字🙂 \n".repeat(16);
+        for _ in 0..512 {
+            for kind in ["text_delta", "thinking_delta"] {
+                log.push_session_event(&json!({
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": kind, "delta": chunk}
+                }));
+            }
+        }
+        assert_eq!(log.active_assistant_chars, chunk.chars().count() * 512);
+        assert_eq!(log.active_thinking_chars, chunk.chars().count() * 512);
+        assert!(log.total_bytes() <= 512);
+        assert!(log.active_assistant_preview.len() <= MAX_ASSISTANT_PREVIEW_BYTES + 5);
+        assert_eq!(log.active_assistant_preview.capacity(), preview_capacity);
+
+        // A final event without text still has the bounded streaming preview.
+        log.push_session_event(&json!({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": []}
+        }));
+        let preview = log.last_assistant_preview().unwrap();
+        assert!(preview.starts_with("文字🙂 文字🙂 "));
+        assert!(preview.ends_with("..."));
+        assert!(preview.len() <= MAX_ASSISTANT_PREVIEW_BYTES);
+        assert!(!preview.contains('\n'));
+        assert_eq!(log.active_assistant_chars, 0);
+        assert_eq!(log.active_thinking_chars, 0);
+        assert!(log.active_assistant_preview.is_empty());
+        assert_eq!(log.active_assistant_preview.capacity(), preview_capacity);
+    }
+
+    #[test]
+    fn release_default_reader_preserves_other_clients_and_explicit_readers() {
+        let mut log = CursorLog::default();
+        log.push_session_event(&json!({
+            "type": "bash_execution_update",
+            "delta": "output"
+        }));
+        let active_client = ReaderKey::Default {
+            mcp_session: "active".to_string(),
+        };
+        let explicit = ReaderKey::Explicit {
+            reader_id: "persistent".to_string(),
+        };
+        log.anchor_reader_at_latest(active_client.clone());
+        log.anchor_reader_at_latest(explicit.clone());
+
+        for connection in 0..64 {
+            let id = format!("daemon-c{connection}");
+            log.anchor_reader_at_latest(ReaderKey::Default {
+                mcp_session: id.clone(),
+            });
+            log.release_default_reader(&id);
+        }
+        log.release_default_reader("already-disconnected");
+        assert_eq!(log.readers.len(), 2);
+        assert!(
+            log.peek_slice(&active_client, ReadOptions::default())
+                .text
+                .is_empty()
+        );
+        assert!(
+            log.peek_slice(&explicit, ReadOptions::default())
+                .text
+                .is_empty()
+        );
+        let disconnected = ReaderKey::Default {
+            mcp_session: "daemon-c0".to_string(),
+        };
+        assert_eq!(
+            log.peek_slice(&disconnected, ReadOptions::default()).text,
+            "output"
+        );
+    }
+
+    #[test]
+    fn a_local_prompt_boundary_does_not_commit_or_rewind_the_shared_reader() {
+        let mut log = CursorLog::default();
+        let reader = ReaderKey::Default {
+            mcp_session: "prompt".to_string(),
+        };
+        log.push_session_event(&json!({"type": "bash_execution_update", "output": "old"}));
+        let boundary = log.latest_seq();
+        log.push_session_event(&json!({"type": "bash_execution_update", "output": "new"}));
+        let local = log.peek_slice_from_seq(&reader, ReadOptions::default(), boundary);
+        assert_eq!(local.text, "new");
+        let uncommitted = log.peek_slice(&reader, ReadOptions::default());
+        assert_eq!(uncommitted.text, "oldnew");
+
+        // A concurrent delivered poll advances the shared reader while the prompt awaits ACK.
+        log.commit_cursor(reader.clone(), uncommitted.next_seq);
+        log.push_session_event(&json!({"type": "bash_execution_update", "output": "later"}));
+        let local = log.peek_slice_from_seq(&reader, ReadOptions::default(), boundary);
+        assert_eq!(local.text, "later");
+        log.commit_cursor(reader.clone(), local.next_seq);
+        assert!(
+            log.peek_slice(&reader, ReadOptions::default())
+                .text
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn compaction_results_survive_async_delivery_and_commit_once() {
+        let mut log = CursorLog::new(512);
+        let reader = ReaderKey::Default {
+            mcp_session: "compact-client".to_string(),
+        };
+        let data = json!({"tokensBefore": 1800, "summary": "Earlier work"});
+        log.push_compaction_completed(true, Some(&data), None);
+        let completed = log.peek_slice(&reader, ReadOptions::default());
+        let detail = completed
+            .text
+            .strip_prefix("[compact completed]\n")
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(detail).unwrap(), data);
+        log.commit_cursor(reader.clone(), completed.next_seq);
+        assert!(
+            log.peek_slice(&reader, ReadOptions::default())
+                .text
+                .is_empty()
+        );
+
+        log.push_compaction_completed(false, None, Some("No model selected"));
+        let failed = log.peek_slice(&reader, ReadOptions::default());
+        assert_eq!(failed.text, "[compact error] No model selected");
+        log.commit_cursor(reader.clone(), failed.next_seq);
+        assert!(
+            log.peek_slice(&reader, ReadOptions::default())
+                .text
+                .is_empty()
+        );
+
+        log.push_compaction_completed(true, Some(&json!({"summary": "x".repeat(2048)})), None);
+        assert!(log.total_bytes() <= 512);
+        let clipped = log.peek_slice(&reader, ReadOptions::default());
+        assert!(
+            clipped.truncated,
+            "ring-level entry clipping must remain visible"
+        );
+        log.commit_cursor(reader.clone(), clipped.next_seq);
+        let next = log.peek_slice(&reader, ReadOptions::default());
+        assert!(next.text.is_empty());
+        assert!(!next.truncated);
+    }
+
+    #[test]
+    fn oversized_bash_chunk_retains_only_bounded_utf8_allocation() {
+        const BUDGET: usize = 256;
+        let mut log = CursorLog::new(BUDGET);
+        let reader = ReaderKey::Default {
+            mcp_session: "bounded-bash".to_string(),
+        };
+        let chunk = format!("x{}", "🙂".repeat(512));
+        log.push_session_event(&json!({
+            "type": "bash_execution_update",
+            "output": chunk.as_str(),
+        }));
+
+        assert_eq!(log.entries.len(), 1);
+        let entry = log.entries.front().expect("retained bash chunk");
+        assert!(
+            entry.text.capacity() + ENTRY_OVERHEAD_BYTES <= BUDGET,
+            "retained allocation must fit the ring budget, not only its text length"
+        );
+        assert!(chunk.starts_with(entry.text.as_str()));
+        assert!(entry.text.ends_with('🙂'));
+        assert!(entry.text.len() < BUDGET - ENTRY_OVERHEAD_BYTES);
+        let retained = entry.text.clone();
+        assert!(log.total_bytes() <= BUDGET);
+
+        let first = log.peek_slice(&reader, ReadOptions::default());
+        assert_eq!(first.text, retained);
+        assert!(first.truncated);
+        assert!(!first.dropped_before_cursor);
+        log.commit_cursor(reader.clone(), first.next_seq);
+        let next = log.peek_slice(&reader, ReadOptions::default());
+        assert!(next.text.is_empty());
+        assert!(!next.truncated);
+    }
+
+    #[test]
+    fn event_gap_is_reported_once_per_reader_with_skipped_count() {
+        let mut log = CursorLog::new(512);
+        let reader = ReaderKey::Default {
+            mcp_session: "gap-client".to_string(),
+        };
+        let observer = ReaderKey::Explicit {
+            reader_id: "observer".to_string(),
+        };
+        log.push_gap(7);
+        log.push_session_event(&json!({
+            "type": "bash_execution_update",
+            "delta": "remaining output"
+        }));
+
+        let first = log.peek_slice(&reader, ReadOptions::default());
+        assert!(first.dropped_before_cursor);
+        assert!(
+            first
+                .text
+                .contains("7 Pi events were skipped before buffering")
+        );
+        assert!(first.text.contains("remaining output"));
+        assert!(log.total_bytes() <= 512);
+        log.commit_cursor(reader.clone(), first.next_seq);
+
+        let next = log.peek_slice(&reader, ReadOptions::default());
+        assert!(!next.dropped_before_cursor);
+        assert!(next.text.is_empty());
+
+        let independent = log.peek_slice(&observer, ReadOptions::default());
+        assert!(independent.dropped_before_cursor);
+        assert!(independent.text.contains("[output gap]"));
+        log.commit_cursor(observer.clone(), independent.next_seq);
+        assert!(
+            !log.peek_slice(&observer, ReadOptions::default())
+                .dropped_before_cursor
+        );
+    }
+
+    #[test]
+    fn event_gap_flag_survives_body_truncation_and_ring_eviction_still_reports_loss() {
+        let mut log = CursorLog::new(1024);
+        let reader = ReaderKey::Explicit {
+            reader_id: "small-response".to_string(),
+        };
+        log.push_gap(3);
+        log.push_session_event(&json!({
+            "type": "bash_execution_update",
+            "delta": "recent output\n".repeat(24)
+        }));
+        let tail = log.peek_slice(
+            &reader,
+            ReadOptions {
+                max_bytes: 100,
+                truncate: TruncateMode::Tail,
+                ..Default::default()
+            },
+        );
+        assert!(tail.truncated);
+        assert!(tail.dropped_before_cursor);
+        assert!(!tail.text.contains("[output gap]"));
+        assert!(tail.text.len() <= 100);
+        log.commit_cursor(reader.clone(), tail.next_seq);
+        assert!(
+            !log.peek_slice(&reader, ReadOptions::default())
+                .dropped_before_cursor
+        );
+
+        // The existing ring-overwrite signal still applies after the gap was consumed.
+        for index in 0..30 {
+            log.push_session_event(&json!({
+                "type": "bash_execution_update",
+                "delta": format!("line {index}: ordinary command output\n")
+            }));
+        }
+        assert!(log.total_bytes() <= 1024);
+        let retained = log.peek_slice(&reader, ReadOptions::default());
+        assert!(retained.dropped_before_cursor);
+        assert!(!retained.text.contains("[output gap]"));
+    }
+
+    #[test]
+    fn first_read_and_replay_report_a_gap_evicted_from_the_ring() {
+        let mut log = CursorLog::new(256);
+        let reader = ReaderKey::Default {
+            mcp_session: "late-first-read".to_string(),
+        };
+        log.push_gap(4);
+        for index in 0..4 {
+            log.push_session_event(&json!({
+                "type": "bash_execution_update",
+                "delta": format!("retained output {index}\n").repeat(3)
+            }));
+        }
+
+        let first = log.peek_slice(&reader, ReadOptions::default());
+        assert!(first.dropped_before_cursor);
+        assert!(!first.text.contains("[output gap]"));
+        assert!(log.total_bytes() <= 256);
+        log.commit_cursor(reader.clone(), first.next_seq);
+        assert!(
+            !log.peek_slice(&reader, ReadOptions::default())
+                .dropped_before_cursor
+        );
+
+        let replay = log.peek_slice(
+            &reader,
+            ReadOptions {
+                from_start: true,
+                ..Default::default()
+            },
+        );
+        assert!(replay.dropped_before_cursor);
+        assert_eq!(replay.text, first.text);
     }
 
     #[test]

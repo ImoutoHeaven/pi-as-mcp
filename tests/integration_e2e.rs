@@ -891,6 +891,10 @@ async fn daemon_start_status_bridge_session_reuse_and_stop() {
         conn2.close_and_wait().await;
     }
 
+    // Keep the bridge's stdin open when the daemon closes its socket.
+    let mut held_bridge = StdioMcpClient::spawn(&env, true);
+    held_bridge.discover_2026().await;
+
     // 5. pi-mcp daemon stop
     let mut stop_cmd = std::process::Command::new(BIN_PATH);
     env.apply_std_env(&mut stop_cmd);
@@ -902,6 +906,22 @@ async fn daemon_start_status_bridge_session_reuse_and_stop() {
         stop_out.status.success(),
         "daemon stop failed: {}",
         String::from_utf8_lossy(&stop_out.stderr)
+    );
+
+    let bridge_status =
+        tokio::time::timeout(Duration::from_secs(8), held_bridge.child.wait()).await;
+    if bridge_status.is_err() {
+        held_bridge
+            .child
+            .kill()
+            .await
+            .expect("clean up stuck bridge");
+    }
+    assert!(
+        bridge_status
+            .expect("bridge must exit while caller keeps stdin open")
+            .expect("wait for bridge")
+            .success()
     );
 
     // Confirm daemon is stopped and mock-Pi child is cleaned up.

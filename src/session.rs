@@ -29,19 +29,25 @@ pub use validate::{
 };
 
 use crate::rpc::{
-    DEFAULT_START_TIMEOUT, ImageInput, PendingUiRequest, PiState, PromptDisposition, RpcClient,
-    RpcError, RpcEvent, RpcSnapshot, RpcSpawnOptions, StreamingBehavior, UiResponsePayload,
+    DEFAULT_START_TIMEOUT, ImageInput, PendingUiRequest, PiState, PromptDisposition,
+    PromptResponse, RpcClient, RpcError, RpcEvent, RpcSnapshot, RpcSpawnOptions, StreamingBehavior,
+    UiResponsePayload,
 };
 use crate::runtime::{EnvConfig, PiCommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::future::{Future, poll_fn};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, broadcast};
+use tokio::sync::{
+    Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore,
+    broadcast,
+};
 use tokio::task::JoinSet;
 
 /// Default grace period for `close_session` and `begin_update_drain` (5 s).
@@ -50,6 +56,8 @@ pub const DEFAULT_GRACE_MS: u64 = 5_000;
 pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 10_000;
 /// Default `list_sessions` limit.
 pub const DEFAULT_LIST_LIMIT: usize = 50;
+/// Fixed retained-session limit, raised to the configured active-process limit when larger.
+pub const MAX_RETAINED_SESSIONS: usize = 64;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -110,7 +118,11 @@ pub enum SessionError {
     Rpc(RpcError),
     NotFound(String),
     AliasInUse(String),
+    AliasTargetCollision(String),
     MaxSessionsReached {
+        max: usize,
+    },
+    RetainedSessionsFull {
         max: usize,
     },
     UpdateInProgress,
@@ -132,9 +144,17 @@ impl fmt::Display for SessionError {
                 f,
                 "session alias {name:?} is already in use by an active or suspended session"
             ),
+            Self::AliasTargetCollision(name) => write!(
+                f,
+                "session alias {name:?} conflicts with an existing session ID or reader handle"
+            ),
             Self::MaxSessionsReached { max } => write!(
                 f,
                 "maximum concurrent active Pi sessions reached ({max}); close or kill an existing session first"
+            ),
+            Self::RetainedSessionsFull { max } => write!(
+                f,
+                "maximum retained Pi sessions reached ({max}); close an unused suspended session before starting another"
             ),
             Self::UpdateInProgress => write!(
                 f,
@@ -207,6 +227,7 @@ pub struct StartSessionOutput {
     pub pending_ui: Vec<PendingUiRequest>,
     pub output: Option<String>,
     pub truncated: bool,
+    pub dropped_before_cursor: bool,
     pub disposition: Option<PromptDisposition>,
 }
 
@@ -222,6 +243,7 @@ pub struct CloseSessionOutput {
     pub discarded_queued: usize,
     pub output: String,
     pub truncated: bool,
+    pub dropped_before_cursor: bool,
 }
 
 /// All 13 typed `pi_rpc` actions plus `raw_rpc` passthrough (§3.2).
@@ -406,11 +428,6 @@ impl UpdateGate {
             .await
             .map_err(|_| SessionError::UpdateInProgress)
     }
-
-    async fn wait_until_clear(self: &Arc<Self>, timeout: Duration) -> Result<(), SessionError> {
-        let _guard = self.read_with_timeout(timeout).await?;
-        Ok(())
-    }
 }
 
 /// In-memory suspended session metadata (never written to disk, §3.3).
@@ -428,6 +445,7 @@ struct SuspendedSession {
 /// Live Pi process metadata inside a [`SessionEntry`].
 struct ActiveSession {
     client: Arc<RpcClient>,
+    events: Arc<ProcessEvents>,
     cwd: Option<PathBuf>,
     raw_args: Vec<String>,
     env: BTreeMap<String, String>,
@@ -451,22 +469,48 @@ enum SessionLifecycle {
     Exited(ExitedSession),
 }
 
+struct ProcessEvents {
+    receiver: Mutex<broadcast::Receiver<RpcEvent>>,
+    signal: Arc<Notify>,
+    stopped: AtomicBool,
+}
+
+impl ProcessEvents {
+    fn new(client: &RpcClient) -> Self {
+        Self {
+            receiver: Mutex::new(client.subscribe()),
+            signal: client.event_signal(),
+            stopped: AtomicBool::new(false),
+        }
+    }
+}
+
 struct SessionEntry {
     session_id: String,
     default_handle: String,
     name: Option<String>,
     lifecycle: Mutex<SessionLifecycle>,
     log: Mutex<CursorLog>,
-    pump_notify: Notify,
-    turn_settled_count: AtomicU64,
-    ui_event_count: AtomicU64,
-    bash_completed_count: AtomicU64,
-    pump_exited: AtomicBool,
     exit_emitted: AtomicBool,
     respawn_lock: tokio::sync::Mutex<()>,
 }
 
+/// Holds update and session lifecycle admission only until a command is enqueued.
+struct CommandAdmission<'a> {
+    _update_guard: OwnedRwLockReadGuard<()>,
+    _session_guard: tokio::sync::MutexGuard<'a, ()>,
+    client: Arc<RpcClient>,
+    resumed_after_update: bool,
+}
+
+impl CommandAdmission<'_> {
+    fn dispatch<T>(self, command: impl FnOnce(&RpcClient) -> T) -> T {
+        command(&self.client)
+    }
+}
+
 struct ExitTransition<'a> {
+    source: Option<&'a Arc<ProcessEvents>>,
     latest_state: Option<PiState>,
     exit_code: Option<i32>,
     signal: Option<i32>,
@@ -481,9 +525,14 @@ impl SessionEntry {
         event_bus: &EventBus,
         transition: ExitTransition<'_>,
     ) {
-        let (session_file, was_draining, skip) = {
+        let (session_file, was_draining) = {
             let mut lc = lock(&self.lifecycle);
-            match &*lc {
+            if let Some(source) = transition.source
+                && !matches!(&*lc, SessionLifecycle::Active(active) if Arc::ptr_eq(&active.events, source))
+            {
+                return;
+            }
+            let (session_file, was_draining, skip) = match &*lc {
                 SessionLifecycle::Active(active) => {
                     if active.draining_for_update && transition.reason != "update_drain_ephemeral" {
                         // Update drain owns the transition to Suspended or ephemeral Exited.
@@ -508,15 +557,12 @@ impl SessionEntry {
                 SessionLifecycle::Exited(ex) => {
                     (ex.last_pi_state.session_file.clone(), false, false)
                 }
+            };
+            if skip || self.exit_emitted.swap(true, Ordering::AcqRel) {
+                return;
             }
+            (session_file, was_draining)
         };
-
-        if skip {
-            return;
-        }
-        if self.exit_emitted.swap(true, Ordering::AcqRel) {
-            return;
-        }
 
         lock(registry).release_alias(&self.session_id, self.name.as_deref());
 
@@ -550,8 +596,16 @@ impl SessionEntry {
         });
     }
     fn summary(&self) -> SessionSummary {
+        self.summary_and_events().0
+    }
+
+    fn summary_and_events(&self) -> (SessionSummary, Option<Arc<ProcessEvents>>) {
         let lc = lock(&self.lifecycle);
-        match &*lc {
+        let events = match &*lc {
+            SessionLifecycle::Active(active) => Some(Arc::clone(&active.events)),
+            _ => None,
+        };
+        let summary = match &*lc {
             SessionLifecycle::Active(active) => {
                 let snap = active.client.snapshot();
                 let state = state_from_snapshot(active.draining, &snap);
@@ -601,15 +655,8 @@ impl SessionEntry {
                 exit_code: ex.exit_code,
                 exit_signal: ex.exit_signal,
             },
-        }
-    }
-
-    fn is_active_process(&self) -> bool {
-        let lc = lock(&self.lifecycle);
-        match &*lc {
-            SessionLifecycle::Active(active) => !active.client.is_exited(),
-            SessionLifecycle::Suspended(_) | SessionLifecycle::Exited(_) => false,
-        }
+        };
+        (summary, events)
     }
 
     fn is_active_or_suspended(&self) -> bool {
@@ -637,11 +684,59 @@ impl Registry {
         }
     }
 
-    fn active_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|e| e.is_active_process())
-            .count()
+    fn check_alias_available(&self, name: &str) -> Result<(), SessionError> {
+        if self.sessions.keys().any(|id| {
+            name == id
+                || name
+                    .strip_prefix(id.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+        }) {
+            return Err(SessionError::AliasTargetCollision(name.to_string()));
+        }
+        if let Some(existing_id) = self.aliases.get(name)
+            && self
+                .sessions
+                .get(existing_id)
+                .is_some_and(|entry| entry.is_active_or_suspended())
+        {
+            return Err(SessionError::AliasInUse(name.to_string()));
+        }
+        Ok(())
+    }
+
+    fn session_id_available(&self, candidate: &str, new_alias: Option<&str>) -> bool {
+        !self.sessions.contains_key(candidate)
+            && !self
+                .aliases
+                .keys()
+                .map(String::as_str)
+                .chain(new_alias)
+                .any(|alias| {
+                    alias == candidate
+                        || alias
+                            .strip_prefix(candidate)
+                            .is_some_and(|suffix| suffix.starts_with('.'))
+                })
+    }
+
+    fn oldest_exited(&self) -> Option<String> {
+        self.order.iter().find_map(|id| {
+            let entry = self.sessions.get(id)?;
+            matches!(&*lock(&entry.lifecycle), SessionLifecycle::Exited(_)).then(|| id.clone())
+        })
+    }
+
+    fn make_room_for_new(&mut self, max: usize) -> Result<(), SessionError> {
+        while self.sessions.len() >= max {
+            let id = self
+                .oldest_exited()
+                .ok_or(SessionError::RetainedSessionsFull { max })?;
+            if let Some(entry) = self.sessions.remove(&id) {
+                self.release_alias(&id, entry.name.as_deref());
+            }
+            self.order.retain(|existing| existing != &id);
+        }
+        Ok(())
     }
 
     fn release_alias(&mut self, session_id: &str, name: Option<&str>) {
@@ -664,7 +759,7 @@ impl Registry {
                 ReaderKey::Default {
                     mcp_session: mcp_session_id.to_string(),
                 },
-                entry.default_handle.clone(),
+                entry.session_id.clone(),
             ));
         }
 
@@ -677,7 +772,7 @@ impl Registry {
                 ReaderKey::Default {
                     mcp_session: mcp_session_id.to_string(),
                 },
-                entry.default_handle.clone(),
+                entry.session_id.clone(),
             ));
         }
 
@@ -707,6 +802,7 @@ pub struct SessionManager {
     registry: Arc<Mutex<Registry>>,
     event_bus: Arc<EventBus>,
     update_gate: Arc<UpdateGate>,
+    process_slots: Arc<Semaphore>,
     drain_wait_timeout: Duration,
 }
 
@@ -719,12 +815,16 @@ impl SessionManager {
     /// Create a [`SessionManager`] with an optional `PiCommand` override (for deterministic
     /// mock-Pi tests; production callers pass `None` so `pi` is resolved fresh per spawn).
     pub fn with_command_override(config: EnvConfig, command_override: Option<PiCommand>) -> Self {
+        let process_slots = Arc::new(Semaphore::new(
+            config.max_sessions.min(Semaphore::MAX_PERMITS),
+        ));
         Self {
             config,
             command_override,
             registry: Arc::new(Mutex::new(Registry::new())),
             event_bus: Arc::new(EventBus::new()),
             update_gate: Arc::new(UpdateGate::new()),
+            process_slots,
             drain_wait_timeout: Duration::from_millis(DEFAULT_DRAIN_TIMEOUT_MS),
         }
     }
@@ -738,6 +838,30 @@ impl SessionManager {
     /// Effective runtime configuration.
     pub fn config(&self) -> &EnvConfig {
         &self.config
+    }
+
+    /// Release the default cursors belonging to a disconnected MCP client.
+    pub fn release_default_reader(&self, mcp_session_id: &str) {
+        let reg = lock(&self.registry);
+        for entry in reg.sessions.values() {
+            lock(&entry.log).release_default_reader(mcp_session_id);
+        }
+    }
+
+    fn output_snapshot(&self, entry: &SessionEntry) -> SessionSummary {
+        capture_output_snapshot(entry, &self.registry, &self.event_bus)
+    }
+
+    fn retained_session_limit(&self) -> usize {
+        MAX_RETAINED_SESSIONS.max(self.config.max_sessions)
+    }
+
+    fn reserve_process_slot(&self) -> Result<OwnedSemaphorePermit, SessionError> {
+        Arc::clone(&self.process_slots)
+            .try_acquire_owned()
+            .map_err(|_| SessionError::MaxSessionsReached {
+                max: self.config.max_sessions,
+            })
     }
 
     /// Start a new Pi RPC session (`docs/design.md` §3.1), optionally sending an initial
@@ -763,24 +887,20 @@ impl SessionManager {
             .read_with_timeout(self.drain_wait_timeout)
             .await?;
 
-        // Pre-check alias uniqueness and max_sessions before spawning.
+        // Check alias and retained-history capacity before reserving a process slot.
         {
             let reg = lock(&self.registry);
-            if let Some(name) = &req.name
-                && let Some(existing_sid) = reg.aliases.get(name)
-                && reg
-                    .sessions
-                    .get(existing_sid)
-                    .is_some_and(|e| e.is_active_or_suspended())
-            {
-                return Err(SessionError::AliasInUse(name.clone()));
+            if let Some(name) = &req.name {
+                reg.check_alias_available(name)?;
             }
-            if reg.active_count() >= self.config.max_sessions {
-                return Err(SessionError::MaxSessionsReached {
-                    max: self.config.max_sessions,
+            if reg.sessions.len() >= self.retained_session_limit() && reg.oldest_exited().is_none()
+            {
+                return Err(SessionError::RetainedSessionsFull {
+                    max: self.retained_session_limit(),
                 });
             }
         }
+        let process_permit = self.reserve_process_slot()?;
 
         let spawn_opts = RpcSpawnOptions {
             agent_dir: agent_dir.clone(),
@@ -792,27 +912,21 @@ impl SessionManager {
             command_override: self.command_override.clone(),
         };
 
-        let client = Arc::new(RpcClient::spawn(spawn_opts).await?);
-        let events_rx = client.subscribe();
+        let client = Arc::new(RpcClient::spawn_with_permit(spawn_opts, process_permit).await?);
+        let events = Arc::new(ProcessEvents::new(&client));
 
-        // Insert into registry (re-checking alias & max_sessions atomically without holding the
-        // mutex across any `.await`).
+        // Re-check alias and retained capacity atomically after the handshake. The reserved
+        // process permit already covers this in-flight child.
         let insert_res: Result<Arc<SessionEntry>, SessionError> = {
             let mut reg = lock(&self.registry);
             if let Some(name) = &req.name
-                && let Some(existing_sid) = reg.aliases.get(name)
-                && reg
-                    .sessions
-                    .get(existing_sid)
-                    .is_some_and(|e| e.is_active_or_suspended())
+                && let Err(error) = reg.check_alias_available(name)
             {
-                Err(SessionError::AliasInUse(name.clone()))
-            } else if reg.active_count() >= self.config.max_sessions {
-                Err(SessionError::MaxSessionsReached {
-                    max: self.config.max_sessions,
-                })
+                Err(error)
+            } else if let Err(err) = reg.make_room_for_new(self.retained_session_limit()) {
+                Err(err)
             } else {
-                let session_id = generate_unique_session_id(&reg);
+                let session_id = generate_unique_session_id(&reg, req.name.as_deref());
                 let default_handle = format!("{session_id}.r1");
                 let mut log = CursorLog::default();
                 log.ensure_reader_at_start(ReaderKey::Default {
@@ -828,6 +942,7 @@ impl SessionManager {
                     name: req.name.clone(),
                     lifecycle: Mutex::new(SessionLifecycle::Active(ActiveSession {
                         client: Arc::clone(&client),
+                        events: Arc::clone(&events),
                         cwd: req.cwd.clone(),
                         raw_args: assembled_args,
                         env: req.env,
@@ -838,11 +953,7 @@ impl SessionManager {
                         draining_for_update: false,
                     })),
                     log: Mutex::new(log),
-                    pump_notify: Notify::new(),
-                    turn_settled_count: AtomicU64::new(0),
-                    ui_event_count: AtomicU64::new(0),
-                    bash_completed_count: AtomicU64::new(0),
-                    pump_exited: AtomicBool::new(false),
+
                     exit_emitted: AtomicBool::new(false),
                     respawn_lock: tokio::sync::Mutex::new(()),
                 });
@@ -868,38 +979,31 @@ impl SessionManager {
             Arc::clone(&entry),
             Arc::clone(&self.registry),
             Arc::clone(&self.event_bus),
-            events_rx,
+            events,
         );
 
-        // Session is now visible in `registry` so `begin_update_drain` can drain it; release the
-        // update-gate read lock before any optional initial prompt wait.
+        // RPC methods enqueue synchronously. Admit the initial prompt before releasing the
+        // spawn gate, then let updates proceed while its response/turn is awaited.
+        let prompt_call = req.prompt.as_ref().map(|message| {
+            let wait = req.wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
+            (deadline, client.prompt(message, &req.images, None))
+        });
         drop(spawn_guard);
 
         let mut output = None;
         let mut truncated = false;
+        let mut dropped_before_cursor = false;
         let mut disposition = None;
+        let mut output_summary = None;
 
-        if let Some(prompt_msg) = req.prompt {
-            let wait_ms = req.wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
+        if let Some((deadline, prompt_call)) = prompt_call {
             let reader_key = ReaderKey::Default {
                 mcp_session: mcp_session_id.to_string(),
             };
-            let before_settled = entry.turn_settled_count.load(Ordering::Acquire);
-            let before_ui = entry.ui_event_count.load(Ordering::Acquire);
-
-            let resp = client.prompt(&prompt_msg, &req.images, None).await?;
-            disposition = Some(resp.disposition.clone());
-
-            if resp.disposition != PromptDisposition::Handled && wait_ms > 0 {
-                wait_for_turn_or_ui(
-                    &entry,
-                    &client,
-                    before_settled,
-                    before_ui,
-                    Duration::from_millis(wait_ms),
-                )
-                .await;
-            }
+            disposition = wait_for_prompt_response(&client, prompt_call, deadline, true)
+                .await?
+                .map(|response| response.disposition);
 
             let read_opts = ReadOptions {
                 from_start: false,
@@ -907,6 +1011,7 @@ impl SessionManager {
                 truncate: req.truncate,
                 include_thinking: req.include_thinking,
             };
+            output_summary = Some(self.output_snapshot(&entry));
             let peeked = {
                 let mut log = lock(&entry.log);
                 let slice = log.peek_slice(&reader_key, read_opts);
@@ -922,9 +1027,10 @@ impl SessionManager {
             };
             output = Some(peeked.text);
             truncated = peeked.truncated;
+            dropped_before_cursor = peeked.dropped_before_cursor;
         }
 
-        let summary = entry.summary();
+        let summary = output_summary.unwrap_or_else(|| entry.summary());
         Ok(StartSessionOutput {
             session_id: summary.session_id,
             handle: summary.handle,
@@ -937,6 +1043,7 @@ impl SessionManager {
             pending_ui: summary.pending_ui,
             output,
             truncated,
+            dropped_before_cursor,
             disposition,
         })
     }
@@ -1013,6 +1120,14 @@ impl SessionManager {
             reg.resolve_target(mcp_session_id, target)?
         };
 
+        // Serialize closing with updates and the entire lazy-spawn/install window.
+        let _update_guard = self
+            .update_gate
+            .read_with_timeout(self.drain_wait_timeout)
+            .await?;
+        let _session_guard = entry.respawn_lock.lock().await;
+        self.require_registered(&entry)?;
+
         let client = {
             let mut lc = lock(&entry.lifecycle);
             match &mut *lc {
@@ -1040,6 +1155,7 @@ impl SessionManager {
                         discarded_queued: 0,
                         output: String::new(),
                         truncated: false,
+                        dropped_before_cursor: false,
                     });
                 }
                 SessionLifecycle::Exited(ex) => {
@@ -1057,6 +1173,7 @@ impl SessionManager {
                         discarded_queued: 0,
                         output: peeked.text,
                         truncated: peeked.truncated,
+                        dropped_before_cursor: peeked.dropped_before_cursor,
                     });
                 }
                 SessionLifecycle::Active(active) => {
@@ -1084,10 +1201,12 @@ impl SessionManager {
             }
         };
 
+        self.output_snapshot(&entry);
         entry.mark_exited_and_emit_once(
             &self.registry,
             &self.event_bus,
             ExitTransition {
+                source: None,
                 latest_state,
                 exit_code,
                 signal: exit_sig,
@@ -1107,6 +1226,7 @@ impl SessionManager {
             discarded_queued,
             output: peeked.text,
             truncated: peeked.truncated,
+            dropped_before_cursor: peeked.dropped_before_cursor,
         })
     }
 
@@ -1118,10 +1238,6 @@ impl SessionManager {
         target: &str,
         action: RpcAction,
     ) -> Result<RpcCallOutput, SessionError> {
-        self.update_gate
-            .wait_until_clear(self.drain_wait_timeout)
-            .await?;
-
         let (entry, reader_key, handle) = {
             let reg = lock(&self.registry);
             reg.resolve_target(mcp_session_id, target)?
@@ -1145,12 +1261,15 @@ impl SessionManager {
                     truncate: *truncate,
                     include_thinking: *include_thinking,
                 };
+                let summary = self.output_snapshot(&entry);
                 let peeked = peek_and_commit(&entry, &reader_key, opts);
-                return Ok(build_rpc_output(&entry, handle, false, peeked, None));
+                return Ok(build_rpc_output(summary, handle, false, peeked, None));
             }
         }
 
-        let (client, resumed_after_update) = self.ensure_active_client(&entry).await?;
+        let admission = self.admit_rpc(&entry).await?;
+        let client = Arc::clone(&admission.client);
+        let mut resumed_after_update = admission.resumed_after_update;
 
         match action {
             RpcAction::Prompt {
@@ -1162,26 +1281,19 @@ impl SessionManager {
                 truncate,
                 include_thinking,
             } => {
-                // Anchor default cursor to the prompt boundary (§5.1).
-                if matches!(reader_key, ReaderKey::Default { .. }) {
-                    lock(&entry.log).anchor_reader_at_latest(reader_key.clone());
-                }
-                let before_settled = entry.turn_settled_count.load(Ordering::Acquire);
-                let before_ui = entry.ui_event_count.load(Ordering::Acquire);
-
-                let resp = client.prompt(&message, &images, streaming_behavior).await?;
-
+                // Keep the new-turn boundary local until a response is ready to deliver.
+                // Rejection or cancellation must preserve the reader's prior unseen output.
+                let boundary = if matches!(reader_key, ReaderKey::Default { .. }) {
+                    self.output_snapshot(&entry);
+                    Some(lock(&entry.log).latest_seq())
+                } else {
+                    None
+                };
                 let wait = wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
-                if resp.disposition != PromptDisposition::Handled && wait > 0 {
-                    wait_for_turn_or_ui(
-                        &entry,
-                        &client,
-                        before_settled,
-                        before_ui,
-                        Duration::from_millis(wait),
-                    )
-                    .await;
-                }
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
+                let command = admission
+                    .dispatch(|client| client.prompt(&message, &images, streaming_behavior));
+                let response = wait_for_prompt_response(&client, command, deadline, true).await?;
 
                 let opts = ReadOptions {
                     from_start: false,
@@ -1189,10 +1301,12 @@ impl SessionManager {
                     truncate,
                     include_thinking,
                 };
-                let peeked = peek_and_commit(&entry, &reader_key, opts);
-                let data = Some(json!({ "disposition": resp.disposition.as_str() }));
+                let summary = self.output_snapshot(&entry);
+                let peeked = peek_and_commit_from_seq(&entry, &reader_key, opts, boundary);
+                let data = response
+                    .map(|response| json!({ "disposition": response.disposition.as_str() }));
                 Ok(build_rpc_output(
-                    &entry,
+                    summary,
                     handle,
                     resumed_after_update,
                     peeked,
@@ -1200,29 +1314,53 @@ impl SessionManager {
                 ))
             }
             RpcAction::Steer { message, images } => {
-                let resp = client.steer(&message, &images).await?;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(DEFAULT_WAIT_MS);
+                let command = admission.dispatch(|client| client.steer(&message, &images));
+                let response = wait_for_prompt_response(&client, command, deadline, false).await?;
+                let (text, data) = match response {
+                    Some(response) => (
+                        format!("steer {}", response.disposition.as_str()),
+                        Some(response.raw),
+                    ),
+                    None => (
+                        "steer submitted; awaiting Pi acknowledgement".to_string(),
+                        None,
+                    ),
+                };
                 Ok(build_non_streaming_output(
                     &entry,
                     handle,
                     resumed_after_update,
-                    format!("steer {}", resp.disposition.as_str()),
+                    text,
                     false,
-                    Some(resp.raw),
+                    data,
                 ))
             }
             RpcAction::FollowUp { message, images } => {
-                let resp = client.follow_up(&message, &images).await?;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(DEFAULT_WAIT_MS);
+                let command = admission.dispatch(|client| client.follow_up(&message, &images));
+                let response = wait_for_prompt_response(&client, command, deadline, false).await?;
+                let (text, data) = match response {
+                    Some(response) => (
+                        format!("follow_up {}", response.disposition.as_str()),
+                        Some(response.raw),
+                    ),
+                    None => (
+                        "follow_up submitted; awaiting Pi acknowledgement".to_string(),
+                        None,
+                    ),
+                };
                 Ok(build_non_streaming_output(
                     &entry,
                     handle,
                     resumed_after_update,
-                    format!("follow_up {}", resp.disposition.as_str()),
+                    text,
                     false,
-                    Some(resp.raw),
+                    data,
                 ))
             }
             RpcAction::Abort => {
-                client.abort().await?;
+                admission.dispatch(RpcClient::abort).await?;
                 Ok(build_non_streaming_output(
                     &entry,
                     handle,
@@ -1233,19 +1371,25 @@ impl SessionManager {
                 ))
             }
             RpcAction::ClearQueue => {
-                let cleared = client.clear_queue().await?;
+                let cleared = admission.dispatch(RpcClient::clear_queue).await?;
                 let data = json!({
                     "steering": cleared.steering,
                     "followUp": cleared.follow_up,
                     "totalDiscarded": cleared.total_discarded(),
                 });
-                let text = format!("cleared {} queued message(s)", cleared.total_discarded());
+                let raw = format!(
+                    "cleared {} queued message(s)\n{}",
+                    cleared.total_discarded(),
+                    serde_json::to_string_pretty(&data).unwrap_or_default()
+                );
+                let (text, truncated) =
+                    truncate_utf8(&raw, DEFAULT_MAX_BYTES, TruncateMode::HeadTail);
                 Ok(build_non_streaming_output(
                     &entry,
                     handle,
                     resumed_after_update,
                     text,
-                    false,
+                    truncated,
                     Some(data),
                 ))
             }
@@ -1256,20 +1400,12 @@ impl SessionManager {
                 truncate,
                 include_thinking,
             } => {
+                drop(admission);
                 let wait = wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
                 if wait > 0 {
                     let snap = client.snapshot();
                     if !snap.is_idle() && snap.pending_ui.is_empty() && !snap.exited {
-                        let before_settled = entry.turn_settled_count.load(Ordering::Acquire);
-                        let before_ui = entry.ui_event_count.load(Ordering::Acquire);
-                        wait_for_turn_or_ui(
-                            &entry,
-                            &client,
-                            before_settled,
-                            before_ui,
-                            Duration::from_millis(wait),
-                        )
-                        .await;
+                        wait_for_turn_or_ui(&client, Duration::from_millis(wait)).await;
                     }
                 }
                 let opts = ReadOptions {
@@ -1278,9 +1414,10 @@ impl SessionManager {
                     truncate,
                     include_thinking,
                 };
+                let summary = self.output_snapshot(&entry);
                 let peeked = peek_and_commit(&entry, &reader_key, opts);
                 Ok(build_rpc_output(
-                    &entry,
+                    summary,
                     handle,
                     resumed_after_update,
                     peeked,
@@ -1295,30 +1432,21 @@ impl SessionManager {
                 truncate,
                 include_thinking,
             } => {
-                let before_settled = entry.turn_settled_count.load(Ordering::Acquire);
-                let before_ui = entry.ui_event_count.load(Ordering::Acquire);
-
-                client.ui_respond(&ui_request_id, payload)?;
+                admission.dispatch(|client| client.ui_respond(&ui_request_id, payload))?;
 
                 if let Some(wait) = wait_ms.filter(|&ms| ms > 0) {
                     let clamped = wait.min(MAX_WAIT_MS);
-                    wait_for_turn_or_ui(
-                        &entry,
-                        &client,
-                        before_settled,
-                        before_ui,
-                        Duration::from_millis(clamped),
-                    )
-                    .await;
+                    wait_for_turn_or_ui(&client, Duration::from_millis(clamped)).await;
                     let opts = ReadOptions {
                         from_start: false,
                         max_bytes: max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
                         truncate,
                         include_thinking,
                     };
+                    let summary = self.output_snapshot(&entry);
                     let peeked = peek_and_commit(&entry, &reader_key, opts);
                     return Ok(build_rpc_output(
-                        &entry,
+                        summary,
                         handle,
                         resumed_after_update,
                         peeked,
@@ -1337,7 +1465,7 @@ impl SessionManager {
                 ))
             }
             RpcAction::GetState => {
-                let st = client.get_state().await?;
+                let st = admission.dispatch(RpcClient::get_state).await?;
                 let data = json!({
                     "model": st.model,
                     "thinkingLevel": st.thinking_level,
@@ -1363,7 +1491,7 @@ impl SessionManager {
                 max_bytes,
                 truncate,
             } => {
-                let val = client.get_messages().await?;
+                let val = admission.dispatch(RpcClient::get_messages).await?;
                 let raw = serde_json::to_string_pretty(&val).unwrap_or_default();
                 let (text, truncated) =
                     truncate_utf8(&raw, max_bytes.unwrap_or(DEFAULT_MAX_BYTES), truncate);
@@ -1381,9 +1509,15 @@ impl SessionManager {
                 model_id,
                 thinking_level,
             } => {
-                let model_val = client
-                    .set_model(&provider, &model_id, thinking_level.as_deref())
+                let model_val = admission
+                    .dispatch(|client| client.set_model(&provider, &model_id))
                     .await?;
+                if let Some(level) = &thinking_level {
+                    let next = self.admit_rpc(&entry).await?;
+                    resumed_after_update |= next.resumed_after_update;
+                    next.dispatch(|client| client.set_thinking_level(level))
+                        .await?;
+                }
                 let text = match &thinking_level {
                     Some(lvl) => format!("model set to {provider}/{model_id} (thinking: {lvl})"),
                     None => format!("model set to {provider}/{model_id}"),
@@ -1405,39 +1539,21 @@ impl SessionManager {
                 include_thinking,
             } => {
                 let wait = wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
-                let client_clone = Arc::clone(&client);
-                let instr = custom_instructions.clone();
-                let mut compact_task =
-                    tokio::spawn(async move { client_clone.compact(instr.as_deref()).await });
 
-                let completed_data = if wait > 0 {
-                    match tokio::time::timeout(Duration::from_millis(wait), &mut compact_task).await
-                    {
-                        Ok(Ok(Ok(val))) => Some(val),
-                        Ok(Ok(Err(err))) => return Err(SessionError::Rpc(err)),
-                        Ok(Err(join_err)) => {
-                            return Err(SessionError::InvalidAction(format!(
-                                "compact task failed: {join_err}"
-                            )));
-                        }
-                        Err(_) => {
-                            // Keep compact_task running in background; caller continues with poll/abort.
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-
+                let command =
+                    admission.dispatch(|client| client.compact(custom_instructions.as_deref()));
+                let completed_data =
+                    wait_for_command("compact", command, Duration::from_millis(wait)).await?;
                 let opts = ReadOptions {
                     from_start: false,
                     max_bytes: max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
                     truncate,
                     include_thinking,
                 };
+                let summary = self.output_snapshot(&entry);
                 let peeked = peek_and_commit(&entry, &reader_key, opts);
                 Ok(build_rpc_output(
-                    &entry,
+                    summary,
                     handle,
                     resumed_after_update,
                     peeked,
@@ -1453,46 +1569,21 @@ impl SessionManager {
                 include_thinking,
             } => {
                 let wait = wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
-                let before_bash = entry.bash_completed_count.load(Ordering::Acquire);
-                let client_clone = Arc::clone(&client);
-                let cmd = command.clone();
-                let mut bash_task =
-                    tokio::spawn(
-                        async move { client_clone.bash(&cmd, exclude_from_context).await },
-                    );
 
-                let completed_data = if wait > 0 {
-                    match tokio::time::timeout(Duration::from_millis(wait), &mut bash_task).await {
-                        Ok(Ok(Ok(val))) => {
-                            // Wait briefly for pump to flush final bash_execution_update / BashCompleted.
-                            wait_for_bash_pump(&entry, before_bash, Duration::from_millis(200))
-                                .await;
-                            Some(val)
-                        }
-                        Ok(Ok(Err(err))) => return Err(SessionError::Rpc(err)),
-                        Ok(Err(join_err)) => {
-                            return Err(SessionError::InvalidAction(format!(
-                                "bash task failed: {join_err}"
-                            )));
-                        }
-                        Err(_) => {
-                            // Still running; caller continues with poll or abort_bash.
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-
+                let command =
+                    admission.dispatch(|client| client.bash(&command, exclude_from_context));
+                let completed_data =
+                    wait_for_command("bash", command, Duration::from_millis(wait)).await?;
                 let opts = ReadOptions {
                     from_start: false,
                     max_bytes: max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
                     truncate,
                     include_thinking,
                 };
+                let summary = self.output_snapshot(&entry);
                 let peeked = peek_and_commit(&entry, &reader_key, opts);
                 Ok(build_rpc_output(
-                    &entry,
+                    summary,
                     handle,
                     resumed_after_update,
                     peeked,
@@ -1500,7 +1591,7 @@ impl SessionManager {
                 ))
             }
             RpcAction::AbortBash => {
-                client.abort_bash().await?;
+                admission.dispatch(RpcClient::abort_bash).await?;
                 Ok(build_non_streaming_output(
                     &entry,
                     handle,
@@ -1511,7 +1602,29 @@ impl SessionManager {
                 ))
             }
             RpcAction::RawRpc { payload } => {
-                let resp = client.raw_rpc(payload).await?;
+                let refresh_state = matches!(
+                    payload.get("type").and_then(Value::as_str),
+                    Some("new_session" | "switch_session" | "fork" | "clone")
+                );
+                let resp = admission.dispatch(|client| client.raw_rpc(payload)).await?;
+                let cancelled = resp
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("cancelled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if refresh_state
+                    && resp.success
+                    && !cancelled
+                    && let Ok(next) = self.admit_rpc(&entry).await
+                {
+                    resumed_after_update |= next.resumed_after_update;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        next.dispatch(RpcClient::get_state),
+                    )
+                    .await;
+                }
                 let text = serde_json::to_string_pretty(&resp.raw).unwrap_or_default();
                 Ok(build_non_streaming_output(
                     &entry,
@@ -1574,6 +1687,9 @@ impl SessionManager {
             summary.total_discarded_queued += discarded_queued;
             summary.cancelled_ui_count += cancelled_ui_count;
 
+            // Observe the terminal RPC snapshot and flush its entire ready batch before
+            // handing this entry to the next process generation.
+            self.output_snapshot(&entry);
             let mut lc = lock(&entry.lifecycle);
             let SessionLifecycle::Active(active) = &*lc else {
                 continue;
@@ -1621,6 +1737,7 @@ impl SessionManager {
                     &self.registry,
                     &self.event_bus,
                     ExitTransition {
+                        source: None,
                         latest_state: Some(latest_state),
                         exit_code,
                         signal: exit_sig,
@@ -1665,10 +1782,12 @@ impl SessionManager {
             let event_bus = Arc::clone(&self.event_bus);
             join_set.spawn(async move {
                 let status = client.kill().await.ok().flatten();
+                capture_output_snapshot(&entry, &registry, &event_bus);
                 entry.mark_exited_and_emit_once(
                     &registry,
                     &event_bus,
                     ExitTransition {
+                        source: None,
                         latest_state: None,
                         exit_code: status.and_then(|s| s.code()),
                         signal: exit_signal_from_status(status),
@@ -1681,43 +1800,53 @@ impl SessionManager {
         while join_set.join_next().await.is_some() {}
     }
 
+    fn require_registered(&self, entry: &Arc<SessionEntry>) -> Result<(), SessionError> {
+        let reg = lock(&self.registry);
+        if reg
+            .sessions
+            .get(&entry.session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            Ok(())
+        } else {
+            Err(SessionError::NotFound(entry.session_id.clone()))
+        }
+    }
+
+    async fn admit_rpc<'a>(
+        &self,
+        entry: &'a Arc<SessionEntry>,
+    ) -> Result<CommandAdmission<'a>, SessionError> {
+        let update_guard = self
+            .update_gate
+            .read_with_timeout(self.drain_wait_timeout)
+            .await?;
+        let session_guard = entry.respawn_lock.lock().await;
+        self.require_registered(entry)?;
+        let (client, resumed_after_update) = self.ensure_active_client(entry).await?;
+        Ok(CommandAdmission {
+            _update_guard: update_guard,
+            _session_guard: session_guard,
+            client,
+            resumed_after_update,
+        })
+    }
+
+    // The caller holds update_gate -> respawn_lock through this method and dispatch.
     async fn ensure_active_client(
         &self,
         entry: &Arc<SessionEntry>,
     ) -> Result<(Arc<RpcClient>, bool), SessionError> {
-        // Fast path: already active or exited.
-        {
-            let lc = lock(&entry.lifecycle);
-            match &*lc {
-                SessionLifecycle::Active(active) => {
-                    return Ok((Arc::clone(&active.client), false));
-                }
-                SessionLifecycle::Exited(ex) => {
-                    return Err(SessionError::SessionExited {
-                        session_id: entry.session_id.clone(),
-                        exit_code: ex.exit_code,
-                        signal: ex.exit_signal,
-                    });
-                }
-                SessionLifecycle::Suspended(_) => {}
-            }
-        }
-
-        // Fixed lock order: `update_gate` (shared read) -> `entry.respawn_lock` -> `registry` /
-        // `entry.lifecycle`. Holding the read lock across spawn + install ensures
-        // `begin_update_drain` waits for any in-flight respawn and drains it before `pi update`.
-        let _spawn_guard = self
-            .update_gate
-            .read_with_timeout(self.drain_wait_timeout)
-            .await?;
-
-        // Serialize transparent lazy respawn for this session.
-        let _respawn_guard = entry.respawn_lock.lock().await;
-
         let suspended = {
             let lc = lock(&entry.lifecycle);
             match &*lc {
                 SessionLifecycle::Active(active) => {
+                    if active.draining {
+                        return Err(SessionError::InvalidAction(format!(
+                            "session {} is closing",
+                            entry.session_id
+                        )));
+                    }
                     return Ok((Arc::clone(&active.client), false));
                 }
                 SessionLifecycle::Exited(ex) => {
@@ -1730,12 +1859,7 @@ impl SessionManager {
                 SessionLifecycle::Suspended(susp) => susp.clone(),
             }
         };
-
-        if lock(&self.registry).active_count() >= self.config.max_sessions {
-            return Err(SessionError::MaxSessionsReached {
-                max: self.config.max_sessions,
-            });
-        }
+        let process_permit = self.reserve_process_slot()?;
 
         let mut resume_args = suspended.sanitized_args.clone();
         resume_args.push("--session".to_string());
@@ -1751,15 +1875,15 @@ impl SessionManager {
             command_override: self.command_override.clone(),
         };
 
-        let client = Arc::new(RpcClient::spawn(spawn_opts).await?);
-        let events_rx = client.subscribe();
+        let client = Arc::new(RpcClient::spawn_with_permit(spawn_opts, process_permit).await?);
+        let events = Arc::new(ProcessEvents::new(&client));
 
-        entry.pump_exited.store(false, Ordering::Release);
-        entry.exit_emitted.store(false, Ordering::Release);
         {
             let mut lc = lock(&entry.lifecycle);
+            entry.exit_emitted.store(false, Ordering::Release);
             *lc = SessionLifecycle::Active(ActiveSession {
                 client: Arc::clone(&client),
+                events: Arc::clone(&events),
                 cwd: suspended.cwd,
                 raw_args: resume_args,
                 env: suspended.env,
@@ -1775,10 +1899,68 @@ impl SessionManager {
             Arc::clone(entry),
             Arc::clone(&self.registry),
             Arc::clone(&self.event_bus),
-            events_rx,
+            events,
         );
 
         Ok((client, true))
+    }
+}
+
+async fn wait_for_prompt_response(
+    client: &RpcClient,
+    command: impl Future<Output = Result<PromptResponse, RpcError>>,
+    deadline: tokio::time::Instant,
+    wait_for_turn: bool,
+) -> Result<Option<PromptResponse>, SessionError> {
+    let mut command = Box::pin(command);
+    let response = loop {
+        let notified = client.state_notified();
+        // Even waitMs=0 observes immediate admission errors or an already-arrived ACK.
+        if let Poll::Ready(result) = poll_fn(|cx| Poll::Ready(command.as_mut().poll(cx))).await {
+            break result?;
+        }
+        let snapshot = client.snapshot();
+        if !snapshot.pending_ui.is_empty()
+            || snapshot.exited
+            || tokio::time::Instant::now() >= deadline
+        {
+            // RPC retains admitted work and reports a later rejection through PromptFailed.
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            result = command.as_mut() => break result?,
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => return Ok(None),
+        }
+    };
+    if wait_for_turn && response.disposition != PromptDisposition::Handled {
+        wait_for_turn_or_ui_until(client, deadline).await;
+    }
+    Ok(Some(response))
+}
+
+async fn wait_for_command(
+    operation: &'static str,
+    command: impl Future<Output = Result<Value, RpcError>> + Send + 'static,
+    wait: Duration,
+) -> Result<Option<Value>, SessionError> {
+    let mut command = Box::pin(command);
+    // Poll once even for waitMs=0 so synchronous admission errors are returned immediately.
+    if let Poll::Ready(result) = poll_fn(|cx| Poll::Ready(command.as_mut().poll(cx))).await {
+        return result.map(Some).map_err(SessionError::Rpc);
+    }
+    let mut task = tokio::spawn(command);
+    if wait.is_zero() {
+        return Ok(None);
+    }
+    match tokio::time::timeout(wait, &mut task).await {
+        Ok(Ok(result)) => result.map(Some).map_err(SessionError::Rpc),
+        Ok(Err(err)) => Err(SessionError::InvalidAction(format!(
+            "{operation} task failed: {err}"
+        ))),
+        // Dropping a JoinHandle leaves the admitted operation running for poll/abort.
+        Err(_) => Ok(None),
     }
 }
 
@@ -1791,173 +1973,227 @@ fn spawn_event_pump(
     entry: Arc<SessionEntry>,
     registry: Arc<Mutex<Registry>>,
     event_bus: Arc<EventBus>,
-    mut rx: broadcast::Receiver<RpcEvent>,
+    events: Arc<ProcessEvents>,
 ) {
+    let entry = Arc::downgrade(&entry);
+    let registry = Arc::downgrade(&registry);
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
-                Ok(event) => match event {
-                    RpcEvent::SessionEvent(val) => {
-                        lock(&entry.log).push_session_event(&val);
-                        entry.pump_notify.notify_waiters();
-                    }
-                    RpcEvent::UiNotice(notice) => {
-                        lock(&entry.log).push_ui_notice(&notice);
-                        entry.pump_notify.notify_waiters();
-                    }
-                    RpcEvent::UiRequest(req) => {
-                        lock(&entry.log).push_ui_request(&req);
-                        event_bus.publish_ui_request(UiRequestEvent {
-                            session_id: entry.session_id.clone(),
-                            name: entry.name.clone(),
-                            ui_request_id: req.id.clone(),
-                            method: req.method.as_str().to_string(),
-                            title: req.title.clone(),
-                            message: req.message.clone(),
-                            options: req.options.clone(),
-                            expires_at: format_rfc3339_ms(req.expires_at_epoch_ms),
-                        });
-                        entry.ui_event_count.fetch_add(1, Ordering::AcqRel);
-                        entry.pump_notify.notify_waiters();
-                    }
-                    RpcEvent::UiResolved { .. } => {
-                        entry.pump_notify.notify_waiters();
-                    }
-                    RpcEvent::StateUpdated(_) => {
-                        entry.pump_notify.notify_waiters();
-                    }
-                    RpcEvent::TurnSettled {
-                        aborted,
-                        stop_reason,
-                        error,
-                        state,
-                    } => {
-                        let preview = lock(&entry.log)
-                            .last_assistant_preview()
-                            .map(str::to_string);
-                        let status = if aborted {
-                            "aborted"
-                        } else if error.is_some() {
-                            "error"
-                        } else {
-                            "idle"
-                        };
-                        if let Some(err_msg) = &error {
-                            event_bus.publish_error(SessionErrorEvent {
-                                session_id: entry.session_id.clone(),
-                                name: entry.name.clone(),
-                                kind: "assistant_error".to_string(),
-                                message: err_msg.clone(),
-                            });
-                        }
-                        event_bus.publish_turn_settled(TurnSettledEvent {
-                            session_id: entry.session_id.clone(),
-                            name: entry.name.clone(),
-                            status: status.to_string(),
-                            stop_reason,
-                            error,
-                            last_assistant_preview: preview,
-                            session_file: state.session_file,
-                        });
-                        entry.turn_settled_count.fetch_add(1, Ordering::AcqRel);
-                        entry.pump_notify.notify_waiters();
-                    }
-                    RpcEvent::BashCompleted {
-                        success,
-                        data,
-                        error,
-                        ..
-                    } => {
-                        lock(&entry.log).push_bash_completed(
-                            success,
-                            data.as_ref(),
-                            error.as_deref(),
-                        );
-                        if let Some(err_msg) = error {
-                            event_bus.publish_error(SessionErrorEvent {
-                                session_id: entry.session_id.clone(),
-                                name: entry.name.clone(),
-                                kind: "bash_error".to_string(),
-                                message: err_msg,
-                            });
-                        }
-                        entry.bash_completed_count.fetch_add(1, Ordering::AcqRel);
-                        entry.pump_notify.notify_waiters();
-                    }
-                    RpcEvent::Exited {
-                        exit_code,
-                        signal,
-                        diagnostics,
-                    } => {
-                        entry.mark_exited_and_emit_once(
-                            &registry,
-                            &event_bus,
-                            ExitTransition {
-                                latest_state: None,
-                                exit_code,
-                                signal,
-                                reason: "process_exited",
-                                unexpected_diagnostics: Some(&diagnostics),
-                            },
-                        );
-                        entry.pump_exited.store(true, Ordering::Release);
-                        entry.pump_notify.notify_waiters();
-                        break;
-                    }
-                },
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+            // A signal alone does not keep RpcClient alive. The receiver lock is held only
+            // while applying a bounded ready batch, never while waiting for more events.
+            let notified = events.signal.notified();
+            let more = {
+                let (Some(entry), Some(registry)) = (entry.upgrade(), registry.upgrade()) else {
+                    return;
+                };
+                flush_events(&entry, &registry, &event_bus, &events)
+            };
+            if events.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if more {
+                tokio::task::yield_now().await;
+            } else {
+                notified.await;
             }
         }
     });
 }
 
-async fn wait_for_turn_or_ui(
+// The caller takes the RPC snapshot before flushing. Since RPC changes state and
+// publishes the associated events under the same lock, this ready batch includes
+// every event that precedes that snapshot. Newer events can wait for the next batch.
+fn flush_events(
     entry: &SessionEntry,
-    client: &RpcClient,
-    before_settled: u64,
-    before_ui: u64,
-    timeout: Duration,
-) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let pump_notified = entry.pump_notify.notified();
-        let rpc_notified = client.state_notified();
-
-        let settled_now = entry.turn_settled_count.load(Ordering::Acquire) > before_settled;
-        let ui_arrived = entry.ui_event_count.load(Ordering::Acquire) > before_ui;
-        let exited = entry.pump_exited.load(Ordering::Acquire);
-        let snap = client.snapshot();
-
-        if settled_now || ui_arrived || exited || !snap.pending_ui.is_empty() {
-            return;
+    registry: &Mutex<Registry>,
+    event_bus: &EventBus,
+    events: &Arc<ProcessEvents>,
+) -> bool {
+    if events.stopped.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut receiver = lock(&events.receiver);
+    {
+        let lc = lock(&entry.lifecycle);
+        if !matches!(&*lc, SessionLifecycle::Active(active) if Arc::ptr_eq(&active.events, events))
+        {
+            events.stopped.store(true, Ordering::Release);
+            return false;
         }
-        if snap.is_idle() && !snap.exited {
-            // Give the pump a tiny turn to flush any remaining broadcast frames if `is_idle()`
-            // became true synchronously before `TurnSettled` reached the pump.
-            tokio::task::yield_now().await;
-            return;
-        }
-
-        let wait_fut = async {
-            tokio::select! {
-                _ = pump_notified => {}
-                _ = rpc_notified => {}
+    }
+    let mut remaining = receiver.len();
+    while remaining > 0 {
+        match receiver.try_recv() {
+            Ok(event) => {
+                remaining -= 1;
+                apply_event(entry, registry, event_bus, events, event);
+                if events.stopped.load(Ordering::Acquire) {
+                    return false;
+                }
             }
-        };
-        if tokio::time::timeout_at(deadline, wait_fut).await.is_err() {
-            return;
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                let lc = lock(&entry.lifecycle);
+                if !matches!(&*lc, SessionLifecycle::Active(active) if Arc::ptr_eq(&active.events, events))
+                {
+                    events.stopped.store(true, Ordering::Release);
+                    return false;
+                }
+                lock(&entry.log).push_gap(skipped);
+                remaining =
+                    remaining.saturating_sub(usize::try_from(skipped).unwrap_or(usize::MAX));
+            }
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(broadcast::error::TryRecvError::Closed) => {
+                events.stopped.store(true, Ordering::Release);
+                return false;
+            }
+        }
+    }
+    !receiver.is_empty()
+}
+
+fn apply_event(
+    entry: &SessionEntry,
+    registry: &Mutex<Registry>,
+    event_bus: &EventBus,
+    events: &Arc<ProcessEvents>,
+    event: RpcEvent,
+) {
+    // Check the source and apply each event under the same lifecycle lock. A delayed
+    // old process can never update the resumed process's log, notices, or exit flags.
+    let lc = lock(&entry.lifecycle);
+    if !matches!(&*lc, SessionLifecycle::Active(active) if Arc::ptr_eq(&active.events, events)) {
+        events.stopped.store(true, Ordering::Release);
+        return;
+    }
+    match event {
+        RpcEvent::SessionEvent(val) => {
+            lock(&entry.log).push_session_event(&val);
+        }
+        RpcEvent::UiNotice(notice) => {
+            lock(&entry.log).push_ui_notice(&notice);
+        }
+        RpcEvent::UiRequest(req) => {
+            lock(&entry.log).push_ui_request(&req);
+            event_bus.publish_ui_request(UiRequestEvent {
+                session_id: entry.session_id.clone(),
+                name: entry.name.clone(),
+                ui_request_id: req.id.clone(),
+                method: req.method.as_str().to_string(),
+                title: req.title.clone(),
+                message: req.message.clone(),
+                options: req.options.clone(),
+                expires_at: format_rfc3339_ms(req.expires_at_epoch_ms),
+            });
+        }
+        RpcEvent::UiResolved { .. } | RpcEvent::StateUpdated(_) => {}
+        RpcEvent::PromptFailed { command, error } => {
+            lock(&entry.log).push_prompt_failed(&command, &error);
+            event_bus.publish_error(SessionErrorEvent {
+                session_id: entry.session_id.clone(),
+                name: entry.name.clone(),
+                kind: format!("{command}_error"),
+                message: error,
+            });
+        }
+        RpcEvent::TurnSettled {
+            aborted,
+            stop_reason,
+            error,
+            state,
+        } => {
+            let preview = lock(&entry.log)
+                .last_assistant_preview()
+                .map(str::to_string);
+            let status = if aborted {
+                "aborted"
+            } else if error.is_some() {
+                "error"
+            } else {
+                "idle"
+            };
+            if let Some(err_msg) = &error {
+                event_bus.publish_error(SessionErrorEvent {
+                    session_id: entry.session_id.clone(),
+                    name: entry.name.clone(),
+                    kind: "assistant_error".to_string(),
+                    message: err_msg.clone(),
+                });
+            }
+            event_bus.publish_turn_settled(TurnSettledEvent {
+                session_id: entry.session_id.clone(),
+                name: entry.name.clone(),
+                status: status.to_string(),
+                stop_reason,
+                error,
+                last_assistant_preview: preview,
+                session_file: state.session_file,
+            });
+        }
+        RpcEvent::CompactionCompleted {
+            success,
+            data,
+            error,
+            ..
+        } => {
+            lock(&entry.log).push_compaction_completed(success, data.as_ref(), error.as_deref());
+            if let Some(message) = error {
+                event_bus.publish_error(SessionErrorEvent {
+                    session_id: entry.session_id.clone(),
+                    name: entry.name.clone(),
+                    kind: "compaction_error".to_string(),
+                    message,
+                });
+            }
+        }
+        RpcEvent::BashCompleted {
+            success,
+            data,
+            error,
+            ..
+        } => {
+            lock(&entry.log).push_bash_completed(success, data.as_ref(), error.as_deref());
+            if let Some(message) = error {
+                event_bus.publish_error(SessionErrorEvent {
+                    session_id: entry.session_id.clone(),
+                    name: entry.name.clone(),
+                    kind: "bash_error".to_string(),
+                    message,
+                });
+            }
+        }
+        RpcEvent::Exited {
+            exit_code,
+            signal,
+            diagnostics,
+        } => {
+            drop(lc);
+            entry.mark_exited_and_emit_once(
+                registry,
+                event_bus,
+                ExitTransition {
+                    source: Some(events),
+                    latest_state: None,
+                    exit_code,
+                    signal,
+                    reason: "process_exited",
+                    unexpected_diagnostics: Some(&diagnostics),
+                },
+            );
+            events.stopped.store(true, Ordering::Release);
         }
     }
 }
 
-async fn wait_for_bash_pump(entry: &SessionEntry, before_bash: u64, timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
+async fn wait_for_turn_or_ui(client: &RpcClient, timeout: Duration) {
+    wait_for_turn_or_ui_until(client, tokio::time::Instant::now() + timeout).await;
+}
+
+async fn wait_for_turn_or_ui_until(client: &RpcClient, deadline: tokio::time::Instant) {
     loop {
-        let notified = entry.pump_notify.notified();
-        if entry.bash_completed_count.load(Ordering::Acquire) > before_bash
-            || entry.pump_exited.load(Ordering::Acquire)
-        {
+        let notified = client.state_notified();
+        let snap = client.snapshot();
+        if snap.is_idle() || snap.exited || !snap.pending_ui.is_empty() {
             return;
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -1966,15 +2202,36 @@ async fn wait_for_bash_pump(entry: &SessionEntry, before_bash: u64, timeout: Dur
     }
 }
 
+fn capture_output_snapshot(
+    entry: &SessionEntry,
+    registry: &Mutex<Registry>,
+    event_bus: &EventBus,
+) -> SessionSummary {
+    let (summary, events) = entry.summary_and_events();
+    if let Some(events) = events {
+        flush_events(entry, registry, event_bus, &events);
+    }
+    summary
+}
+
 fn peek_and_commit(entry: &SessionEntry, reader: &ReaderKey, opts: ReadOptions) -> PeekedSlice {
+    peek_and_commit_from_seq(entry, reader, opts, None)
+}
+
+fn peek_and_commit_from_seq(
+    entry: &SessionEntry,
+    reader: &ReaderKey,
+    opts: ReadOptions,
+    boundary: Option<u64>,
+) -> PeekedSlice {
     let mut log = lock(&entry.log);
-    let slice = log.peek_slice(reader, opts);
+    let slice = log.peek_slice_from_seq(reader, opts, boundary.unwrap_or(0));
     log.commit_cursor(reader.clone(), slice.next_seq);
     slice
 }
 
 fn build_rpc_call_output(
-    entry: &SessionEntry,
+    summary: SessionSummary,
     handle: String,
     resumed_after_update: bool,
     text: String,
@@ -1982,7 +2239,6 @@ fn build_rpc_call_output(
     dropped_before_cursor: bool,
     data: Option<Value>,
 ) -> RpcCallOutput {
-    let summary = entry.summary();
     RpcCallOutput {
         session_id: summary.session_id,
         handle,
@@ -2001,14 +2257,14 @@ fn build_rpc_call_output(
 }
 
 fn build_rpc_output(
-    entry: &SessionEntry,
+    summary: SessionSummary,
     handle: String,
     resumed_after_update: bool,
     peeked: PeekedSlice,
     data: Option<Value>,
 ) -> RpcCallOutput {
     build_rpc_call_output(
-        entry,
+        summary,
         handle,
         resumed_after_update,
         peeked.text,
@@ -2027,7 +2283,7 @@ fn build_non_streaming_output(
     data: Option<Value>,
 ) -> RpcCallOutput {
     build_rpc_call_output(
-        entry,
+        entry.summary(),
         handle,
         resumed_after_update,
         text,
@@ -2059,19 +2315,29 @@ fn state_from_snapshot(draining: bool, snap: &RpcSnapshot) -> SessionState {
     SessionState::Idle
 }
 
-fn generate_unique_session_id(reg: &Registry) -> String {
+fn generate_unique_session_id(reg: &Registry, new_alias: Option<&str>) -> String {
     for _ in 0..16 {
         let mut bytes = [0u8; 3];
         if getrandom::fill(&mut bytes).is_err() {
-            let n = reg.order.len() as u32 + 1;
-            bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+            break;
         }
         let candidate = format!("pi-{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2]);
-        if !reg.sessions.contains_key(&candidate) {
+        if reg.session_id_available(&candidate, new_alias) {
             return candidate;
         }
     }
-    format!("pi-{}", reg.order.len() + 1)
+    fallback_session_id(reg, new_alias)
+}
+
+fn fallback_session_id(reg: &Registry, new_alias: Option<&str>) -> String {
+    let mut sequence = 1_u64;
+    loop {
+        let candidate = format!("pi-{sequence}");
+        if reg.session_id_available(&candidate, new_alias) {
+            return candidate;
+        }
+        sequence += 1;
+    }
 }
 
 #[cfg(unix)]
@@ -2300,6 +2566,1317 @@ function handle(cmd) {
   }
 }
 "#;
+
+    async fn is_pending<F: Future>(mut future: std::pin::Pin<&mut F>) -> bool {
+        matches!(
+            poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await,
+            Poll::Pending
+        )
+    }
+
+    fn poll_action(wait_ms: u64) -> RpcAction {
+        RpcAction::Poll {
+            wait_ms: Some(wait_ms),
+            from_start: false,
+            max_bytes: None,
+            truncate: TruncateMode::HeadTail,
+            include_thinking: false,
+        }
+    }
+
+    fn test_manager(tmp: &TempDir, script: &str, max_sessions: usize) -> SessionManager {
+        let path = tmp.path().join("mock-pi.mjs");
+        fs::write(&path, script).expect("write mock");
+        SessionManager::with_command_override(
+            EnvConfig {
+                agent_dir: Some(tmp.path().to_path_buf()),
+                max_sessions,
+                ..EnvConfig::default()
+            },
+            Some(node_mock_command(&path)),
+        )
+    }
+
+    #[tokio::test]
+    async fn close_and_kill_serialize_with_an_in_flight_resume() {
+        for kill in [false, true] {
+            let tmp = TempDir::new("close-resume");
+            let mgr = test_manager(&tmp, MOCK_DELAYED_AND_STREAMING_PI, 1);
+            let started = mgr
+                .start_session("owner", StartSessionRequest::default())
+                .await
+                .expect("start");
+            let (gate, _) = mgr
+                .begin_update_drain(Duration::from_secs(2))
+                .await
+                .expect("suspend");
+            drop(gate);
+
+            let entry = lock(&mgr.registry).sessions[&started.session_id].clone();
+            let mut resume =
+                Box::pin(mgr.rpc_call("owner", &started.session_id, RpcAction::GetState));
+            assert!(
+                is_pending(resume.as_mut()).await,
+                "resume enters its handshake"
+            );
+            assert_eq!(mgr.process_slots.available_permits(), 0);
+
+            let mode = if kill {
+                TerminateMode::Kill
+            } else {
+                TerminateMode::Close {
+                    grace: Duration::from_secs(2),
+                }
+            };
+            let mut close = Box::pin(mgr.terminate_session("owner", &started.session_id, mode));
+            assert!(
+                is_pending(close.as_mut()).await,
+                "close waits for resume ownership"
+            );
+            let (_, closed) = tokio::join!(resume, close);
+            assert_eq!(
+                closed.expect("close after resume").state,
+                SessionState::Exited
+            );
+            assert!(matches!(
+                &*lock(&entry.lifecycle),
+                SessionLifecycle::Exited(_)
+            ));
+            assert!(
+                mgr.list_sessions(SessionStateFilter::Active, None)
+                    .is_empty()
+            );
+            assert_eq!(mgr.process_slots.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn process_slots_cover_parallel_resume_and_start_handshakes() {
+        let tmp = TempDir::new("process-slots");
+        let mgr = test_manager(&tmp, MOCK_DELAYED_AND_STREAMING_PI, 2);
+        let first = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("first");
+        let second = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("second");
+        let (gate, _) = mgr
+            .begin_update_drain(Duration::from_secs(2))
+            .await
+            .expect("suspend");
+        drop(gate);
+        assert_eq!(mgr.process_slots.available_permits(), 2);
+
+        let mut starting = Box::pin(mgr.start_session("owner", StartSessionRequest::default()));
+        assert!(is_pending(starting.as_mut()).await);
+        assert_eq!(mgr.process_slots.available_permits(), 1);
+        let mut resuming = Box::pin(mgr.rpc_call("owner", &first.session_id, RpcAction::GetState));
+        assert!(is_pending(resuming.as_mut()).await);
+        assert_eq!(mgr.process_slots.available_permits(), 0);
+        assert!(matches!(
+            mgr.rpc_call("owner", &second.session_id, RpcAction::GetState)
+                .await,
+            Err(SessionError::MaxSessionsReached { max: 2 })
+        ));
+        let (started, resumed) = tokio::join!(starting, resuming);
+        assert!(started.is_ok());
+        assert!(resumed.expect("resume winner").resumed_after_update);
+        assert_eq!(mgr.list_sessions(SessionStateFilter::Active, None).len(), 2);
+        assert_eq!(
+            mgr.list_sessions(SessionStateFilter::Suspended, None).len(),
+            1
+        );
+        mgr.shutdown_all().await;
+        assert_eq!(mgr.process_slots.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn dispatch_admission_precedes_update_without_holding_long_waits() {
+        let tmp = TempDir::new("dispatch-gate");
+        let mgr = test_manager(&tmp, MOCK_DELAYED_AND_STREAMING_PI, 1);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        let entry = lock(&mgr.registry).sessions[&started.session_id].clone();
+
+        let admission = mgr.admit_rpc(&entry).await.expect("admit command");
+        let mut update = Box::pin(mgr.begin_update_drain(Duration::from_secs(2)));
+        assert!(
+            is_pending(update.as_mut()).await,
+            "update cannot cross dispatch admission"
+        );
+        let command = admission.dispatch(|client| client.prompt("slow-chunks", &[], None));
+        let (response, drained) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(command, update)
+        })
+        .await
+        .expect("command and drain complete without holding the gate across response wait");
+        assert!(response.is_ok(), "admitted prompt precedes drain controls");
+        let (gate, report) = drained.expect("drain");
+        assert_eq!(report.suspended.len(), 1);
+        drop(gate);
+
+        let mut long_prompt = Box::pin(mgr.rpc_call(
+            "owner",
+            &started.session_id,
+            RpcAction::Prompt {
+                message: "slow-chunks".to_string(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                wait_ms: Some(MAX_WAIT_MS),
+                max_bytes: None,
+                truncate: TruncateMode::HeadTail,
+                include_thinking: false,
+            },
+        ));
+        assert!(is_pending(long_prompt.as_mut()).await);
+        let (result, drained) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(long_prompt, mgr.begin_update_drain(Duration::from_secs(2)))
+        })
+        .await
+        .expect("update is not held behind the long prompt wait");
+        assert!(result.is_ok());
+        let (gate, _) = drained.expect("second drain");
+        drop(gate);
+        mgr.close_session("owner", &started.session_id, None)
+            .await
+            .expect("close suspended");
+    }
+
+    #[tokio::test]
+    async fn alias_results_continue_the_same_default_reader() {
+        let tmp = TempDir::new("default-handle");
+        let mgr = test_manager(&tmp, MOCK_SESSION_PI, 1);
+        let started = mgr
+            .start_session(
+                "owner",
+                StartSessionRequest {
+                    name: Some("worker".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("start");
+        let reply = mgr
+            .rpc_call(
+                "owner",
+                "worker",
+                RpcAction::Prompt {
+                    message: "one reply".to_string(),
+                    images: Vec::new(),
+                    streaming_behavior: None,
+                    wait_ms: Some(5_000),
+                    max_bytes: None,
+                    truncate: TruncateMode::HeadTail,
+                    include_thinking: false,
+                },
+            )
+            .await
+            .expect("prompt by alias");
+        assert_eq!(reply.handle, started.session_id);
+        assert_eq!(reply.text, "reply:one reply");
+        assert!(
+            mgr.rpc_call("owner", &reply.handle, poll_action(0))
+                .await
+                .expect("continue")
+                .text
+                .is_empty()
+        );
+        assert_eq!(
+            mgr.rpc_call("other", &reply.handle, poll_action(0))
+                .await
+                .expect("other default")
+                .text,
+            "reply:one reply"
+        );
+        assert_eq!(
+            mgr.rpc_call("owner", &started.handle, poll_action(0))
+                .await
+                .expect("explicit reader")
+                .text,
+            "reply:one reply"
+        );
+        mgr.shutdown_all().await;
+    }
+
+    fn retained_entry(id: String, suspended: bool) -> Arc<SessionEntry> {
+        let state = PiState {
+            session_file: Some(format!("{id}.jsonl")),
+            ..PiState::default()
+        };
+        let lifecycle = if suspended {
+            SessionLifecycle::Suspended(SuspendedSession {
+                cwd: None,
+                session_file: format!("{id}.jsonl"),
+                sanitized_args: Vec::new(),
+                env: BTreeMap::new(),
+                agent_dir: PathBuf::from("."),
+                approve: None,
+                last_pi_state: state,
+            })
+        } else {
+            SessionLifecycle::Exited(ExitedSession {
+                cwd: None,
+                last_pi_state: state,
+                exit_code: Some(0),
+                exit_signal: None,
+            })
+        };
+        Arc::new(SessionEntry {
+            default_handle: format!("{id}.r1"),
+            session_id: id,
+            name: None,
+            lifecycle: Mutex::new(lifecycle),
+            log: Mutex::new(CursorLog::default()),
+
+            exit_emitted: AtomicBool::new(!suspended),
+            respawn_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    #[tokio::test]
+    async fn retained_history_evicts_old_exits_and_preserves_suspended_sessions() {
+        let mgr = SessionManager::new(EnvConfig::default());
+        let cap = mgr.retained_session_limit();
+        let old = {
+            let mut reg = lock(&mgr.registry);
+            let entry = retained_entry("history-0".to_string(), false);
+            let old = Arc::downgrade(&entry);
+            reg.order.push(entry.session_id.clone());
+            reg.sessions.insert(entry.session_id.clone(), entry);
+            for index in 1..(cap + 8) {
+                reg.make_room_for_new(cap).expect("evict exited history");
+                let entry = retained_entry(format!("history-{index}"), false);
+                reg.order.push(entry.session_id.clone());
+                reg.sessions.insert(entry.session_id.clone(), entry);
+                assert!(reg.sessions.len() <= cap);
+                assert_eq!(reg.order.len(), reg.sessions.len());
+            }
+            assert_eq!(reg.order.first().map(String::as_str), Some("history-8"));
+            old
+        };
+        assert!(
+            old.upgrade().is_none(),
+            "eviction releases the retained log owner"
+        );
+
+        {
+            let mut reg = lock(&mgr.registry);
+            reg.sessions.clear();
+            reg.order.clear();
+            for index in 0..cap {
+                let entry = retained_entry(format!("suspended-{index}"), true);
+                reg.order.push(entry.session_id.clone());
+                reg.sessions.insert(entry.session_id.clone(), entry);
+            }
+        }
+        let err = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect_err("full history");
+        assert!(matches!(err, SessionError::RetainedSessionsFull { max } if max == cap));
+        assert_eq!(
+            mgr.list_sessions(SessionStateFilter::Suspended, Some(cap))
+                .len(),
+            cap
+        );
+        mgr.close_session("owner", "suspended-0", None)
+            .await
+            .expect("free one suspended slot");
+        assert_eq!(lock(&mgr.registry).sessions.len(), cap - 1);
+    }
+
+    fn preflight_mock() -> String {
+        MOCK_SESSION_PI.replace(
+            "const decoder = new StringDecoder(\"utf8\");",
+            "let pendingPreflight = null;\nconst decoder = new StringDecoder(\"utf8\");",
+        ).replace(
+            "    case \"prompt\": {",
+            r#"    case "steer":
+    case "follow_up":
+    case "prompt": {
+      if (cmd.message === "ask") {
+        pendingPreflight = cmd;
+        send({ type: "extension_ui_request", id: "preflight-confirm", method: "confirm", title: "Continue?", message: "Waiting before the prompt ACK" });
+        return;
+      }
+      if (cmd.message === "pending-ack") {
+        pendingPreflight = cmd;
+        return;
+      }
+      if (cmd.message === "reject-later") {
+        setTimeout(() => send({ id: cmd.id, type: "response", command: cmd.type, success: false, error: "preflight rejected" }), 40);
+        return;
+      }
+      if (state.isStreaming && !cmd.streamingBehavior) {
+        send({ id: cmd.id, type: "response", command: cmd.type, success: false, error: "streamingBehavior is required while streaming" });
+        return;
+      }
+      if (cmd.message === "hold") {
+        state.isStreaming = true;
+        send({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { disposition: "started" } });
+        send({ type: "agent_start" });
+        send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "prior unread output" } });
+        return;
+      }"#,
+        ).replace(
+            "    case \"get_argv\":",
+            r#"    case "extension_ui_response":
+    case "release_prompt": {
+      const pending = pendingPreflight;
+      pendingPreflight = null;
+      if (pending) {
+        send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "preflight completed" }], stopReason: "stop" } });
+        send({ id: pending.id, type: "response", command: pending.type, success: true, data: { disposition: "handled" } });
+      }
+      if (cmd.type === "release_prompt") send({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} });
+      return;
+    }
+    case "get_argv":"#,
+        )
+    }
+
+    fn prompt_action(message: &str, wait_ms: u64) -> RpcAction {
+        RpcAction::Prompt {
+            message: message.to_string(),
+            images: Vec::new(),
+            streaming_behavior: None,
+            wait_ms: Some(wait_ms),
+            max_bytes: None,
+            truncate: TruncateMode::HeadTail,
+            include_thinking: false,
+        }
+    }
+
+    fn confirm_preflight() -> RpcAction {
+        RpcAction::UiRespond {
+            ui_request_id: "preflight-confirm".to_string(),
+            payload: UiResponsePayload::Confirmed(true),
+            wait_ms: Some(3_000),
+            max_bytes: None,
+            truncate: TruncateMode::HeadTail,
+            include_thinking: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_ui_is_deliverable_before_prompt_and_queue_command_acknowledgements() {
+        let tmp = TempDir::new("preflight-ui");
+        let mgr = test_manager(&tmp, &preflight_mock(), 1);
+        let started = tokio::time::timeout(
+            Duration::from_secs(3),
+            mgr.start_session(
+                "owner",
+                StartSessionRequest {
+                    prompt: Some("ask".to_string()),
+                    wait_ms: Some(10_000),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("start returns the preflight dialog before its ACK")
+        .expect("start");
+        assert_eq!(started.state, SessionState::WaitingUi);
+        assert_eq!(started.pending_ui.len(), 1);
+        assert!(started.disposition.is_none());
+        let completed = mgr
+            .rpc_call("owner", &started.session_id, confirm_preflight())
+            .await
+            .expect("answer start preflight");
+        assert_eq!(completed.state, SessionState::Idle);
+        assert!(completed.text.contains("preflight completed"));
+
+        for action in [
+            prompt_action("ask", 10_000),
+            RpcAction::Steer {
+                message: "ask".to_string(),
+                images: Vec::new(),
+            },
+            RpcAction::FollowUp {
+                message: "ask".to_string(),
+                images: Vec::new(),
+            },
+        ] {
+            let waiting = tokio::time::timeout(
+                Duration::from_secs(3),
+                mgr.rpc_call("owner", &started.session_id, action),
+            )
+            .await
+            .expect("preflight UI is returned before ACK")
+            .expect("waiting UI");
+            assert_eq!(waiting.state, SessionState::WaitingUi);
+            assert_eq!(waiting.pending_ui.len(), 1);
+            let completed = mgr
+                .rpc_call("owner", &started.session_id, confirm_preflight())
+                .await
+                .expect("answer preflight");
+            assert_eq!(completed.state, SessionState::Idle);
+        }
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_rejection_after_zero_wait_is_retained_for_poll() {
+        let tmp = TempDir::new("late-prompt-rejection");
+        let mgr = test_manager(&tmp, &preflight_mock(), 1);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        let submitted = mgr
+            .rpc_call(
+                "owner",
+                &started.session_id,
+                prompt_action("reject-later", 0),
+            )
+            .await
+            .expect("submit without waiting for ACK");
+        assert_eq!(submitted.state, SessionState::Running);
+        assert!(submitted.data.is_none());
+        let rejected = mgr
+            .rpc_call("owner", &started.session_id, poll_action(3_000))
+            .await
+            .expect("poll late rejection");
+        assert_eq!(rejected.state, SessionState::Idle);
+        assert!(rejected.text.contains("[prompt error] preflight rejected"));
+        assert!(
+            mgr.rpc_call("owner", &started.session_id, poll_action(0))
+                .await
+                .expect("no replay")
+                .text
+                .is_empty()
+        );
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn rejected_and_cancelled_prompts_preserve_prior_unread_output() {
+        let tmp = TempDir::new("prompt-reader-admission");
+        let mgr = test_manager(&tmp, &preflight_mock(), 1);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        let (entry, client, _) = delay_event_pump(&mgr, &started.session_id);
+        client
+            .prompt("hold", &[], None)
+            .await
+            .expect("streaming turn");
+        client
+            .get_state()
+            .await
+            .expect("preceding event records reached RPC");
+        let rejected = mgr
+            .rpc_call("owner", &started.session_id, prompt_action("next", 3_000))
+            .await
+            .expect_err("Pi rejects prompt without streamingBehavior");
+        assert!(rejected.to_string().contains("streamingBehavior"));
+        let retained = mgr
+            .rpc_call("owner", &started.session_id, poll_action(0))
+            .await
+            .expect("prior output still unread");
+        assert!(retained.text.contains("prior unread output"));
+        mgr.shutdown_all().await;
+        drop(entry);
+        drop(client);
+
+        let tmp = TempDir::new("cancelled-prompt-reader");
+        let mgr = test_manager(&tmp, &preflight_mock(), 1);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        let (_, client, _) = delay_event_pump(&mgr, &started.session_id);
+        client
+            .prompt("previous", &[], None)
+            .await
+            .expect("old prompt");
+        wait_for_turn_or_ui(&client, Duration::from_secs(3)).await;
+        let mut cancelled = Box::pin(mgr.rpc_call(
+            "owner",
+            &started.session_id,
+            prompt_action("pending-ack", 10_000),
+        ));
+        assert!(is_pending(cancelled.as_mut()).await);
+        drop(cancelled);
+        let retained = mgr
+            .rpc_call("owner", &started.session_id, poll_action(0))
+            .await
+            .expect("cancelled prompt did not commit its local boundary");
+        assert!(retained.text.contains("reply:previous"));
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn aliases_cannot_replace_session_ids_or_reader_handles() {
+        let tmp = TempDir::new("alias-namespace");
+        let mgr = test_manager(&tmp, MOCK_SESSION_PI, 2);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        for name in [
+            started.session_id.clone(),
+            started.handle.clone(),
+            format!("{}.other", started.session_id),
+        ] {
+            let error = mgr
+                .start_session(
+                    "owner",
+                    StartSessionRequest {
+                        name: Some(name),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("reserved session/reader namespace");
+            assert!(matches!(error, SessionError::AliasTargetCollision(_)));
+            assert_eq!(mgr.process_slots.available_permits(), 1);
+        }
+        let ordinary = mgr
+            .start_session(
+                "owner",
+                StartSessionRequest {
+                    name: Some("pi-worker".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("ordinary pi-prefixed aliases remain valid");
+        assert_ne!(ordinary.session_id, started.session_id);
+        let original = mgr
+            .rpc_call("owner", &started.handle, poll_action(0))
+            .await
+            .expect("issued handle remains resolvable");
+        assert_eq!(original.session_id, started.session_id);
+        mgr.shutdown_all().await;
+    }
+
+    #[test]
+    fn fallback_ids_avoid_aliases_and_prospective_reader_namespaces() {
+        let mut registry = Registry::new();
+        registry.sessions.insert(
+            "pi-1".to_string(),
+            retained_entry("pi-1".to_string(), false),
+        );
+        registry
+            .aliases
+            .insert("pi-2".to_string(), "pi-1".to_string());
+        registry
+            .aliases
+            .insert("pi-3.r1".to_string(), "pi-1".to_string());
+        assert!(!registry.session_id_available("pi-1", None));
+        assert!(!registry.session_id_available("pi-2", None));
+        assert!(!registry.session_id_available("pi-3", None));
+        assert_eq!(fallback_session_id(&registry, None), "pi-4");
+        assert_eq!(fallback_session_id(&registry, Some("pi-4.r1")), "pi-5");
+        assert!(!registry.session_id_available("pi-abcdef", Some("pi-abcdef")));
+        assert!(!registry.session_id_available("pi-abcdef", Some("pi-abcdef.reader")));
+        assert!(registry.session_id_available("pi-abcdef", Some("pi-worker")));
+    }
+
+    #[tokio::test]
+    async fn start_and_termination_outputs_preserve_loss_flags() {
+        let tmp = TempDir::new("lifecycle-loss-flags");
+        let mgr = test_manager(&tmp, &preflight_mock(), 1);
+        let mut starting = Box::pin(mgr.start_session(
+            "owner",
+            StartSessionRequest {
+                prompt: Some("pending-ack".to_string()),
+                wait_ms: Some(5_000),
+                max_bytes: Some(100),
+                truncate: TruncateMode::Tail,
+                ..Default::default()
+            },
+        ));
+        let entry = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                assert!(
+                    is_pending(starting.as_mut()).await,
+                    "preflight remains unacknowledged"
+                );
+                if let Some(entry) = lock(&mgr.registry).sessions.values().next().cloned() {
+                    break entry;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session installed while waiting for ACK");
+        let client = {
+            let lc = lock(&entry.lifecycle);
+            let SessionLifecycle::Active(active) = &*lc else {
+                panic!("active");
+            };
+            Arc::clone(&active.client)
+        };
+        {
+            let mut log = lock(&entry.log);
+            log.push_gap(3);
+            log.push_session_event(&json!({
+                "type": "bash_execution_update",
+                "output": "retained output ".repeat(100),
+            }));
+        }
+        client
+            .raw_rpc(json!({"type": "release_prompt"}))
+            .await
+            .expect("finish preflight");
+        let started = starting.await.expect("start result");
+        assert!(started.dropped_before_cursor);
+        assert!(started.truncated);
+        assert!(!started.output.as_deref().unwrap().contains("[output gap]"));
+
+        lock(&entry.log).push_gap(2);
+        let closed = mgr
+            .close_session("owner", &started.session_id, Some(1_000))
+            .await
+            .expect("active close");
+        assert!(closed.dropped_before_cursor);
+        let exited = mgr
+            .close_session("other-reader", &started.session_id, None)
+            .await
+            .expect("already exited close");
+        assert!(exited.dropped_before_cursor);
+        assert!(
+            !mgr.close_session("owner", &started.session_id, None)
+                .await
+                .expect("consumed reader")
+                .dropped_before_cursor
+        );
+
+        let killed = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start for kill");
+        let killed_entry = lock(&mgr.registry).sessions[&killed.session_id].clone();
+        lock(&killed_entry.log).push_gap(1);
+        assert!(
+            mgr.kill_session("owner", &killed.session_id)
+                .await
+                .expect("active kill")
+                .dropped_before_cursor
+        );
+
+        let suspended = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start for suspension");
+        let (gate, _) = mgr
+            .begin_update_drain(Duration::from_secs(2))
+            .await
+            .expect("suspend");
+        drop(gate);
+        let closed = mgr
+            .close_session("owner", &suspended.session_id, None)
+            .await
+            .expect("suspended close");
+        assert!(closed.was_suspended);
+        assert!(!closed.dropped_before_cursor);
+    }
+
+    fn completion_mock() -> String {
+        MOCK_SESSION_PI.replace(
+            "send({ id: cmd.id, type: \"response\", command: \"get_state\", success: true, data: state });",
+            "setTimeout(() => send({ id: cmd.id, type: \"response\", command: \"get_state\", success: true, data: state }), 20);",
+        ).replace(
+            "    case \"clear_queue\":",
+            r#"    case "compact":
+      setTimeout(() => {
+        state.isCompacting = true;
+        send({ type: "compaction_start" });
+        setTimeout(() => {
+          state.isCompacting = false;
+          send({ type: "compaction_end" });
+          if (cmd.customInstructions === "unavailable provider") {
+            send({ id: cmd.id, type: "response", command: "compact", success: false, error: "provider unavailable" });
+          } else {
+            send({ id: cmd.id, type: "response", command: "compact", success: true, data: { summary: "compacted result", details: "z".repeat(300) } });
+          }
+        }, 30);
+      }, 50);
+      return;
+    case "bash":
+      setTimeout(() => {
+        send({ type: "bash_execution_update", command: cmd.command, output: "bash output\n" });
+        send({ id: cmd.id, type: "response", command: "bash", success: true, data: { output: "bash output\n", exitCode: 0 } });
+      }, 80);
+      return;
+    case "set_model":
+      state.model = { provider: cmd.provider, id: cmd.modelId };
+      send({ id: cmd.id, type: "response", command: "set_model", success: true, data: state.model });
+      return;
+    case "set_thinking_level":
+      state.thinkingLevel = cmd.level;
+      send({ id: cmd.id, type: "response", command: "set_thinking_level", success: true });
+      return;
+    case "new_session":
+      state.sessionFile = "/tmp/new-pi-session.jsonl";
+      send({ id: cmd.id, type: "response", command: "new_session", success: true, data: { cancelled: false } });
+      return;
+    case "clear_queue":"#,
+        ).replace(
+            "data: { steering: [], followUp: [] }",
+            "data: { steering: [\"visible steering\"], followUp: [\"visible follow-up\"] }",
+        )
+    }
+
+    fn compact_action(wait_ms: u64, max_bytes: Option<usize>) -> RpcAction {
+        RpcAction::Compact {
+            custom_instructions: None,
+            wait_ms: Some(wait_ms),
+            max_bytes,
+            truncate: TruncateMode::HeadTail,
+            include_thinking: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_manager_releases_processes_without_a_pump_ownership_cycle() {
+        let tmp = TempDir::new("manager-drop");
+        let mgr = test_manager(&tmp, MOCK_SESSION_PI, 1);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        let entry = Arc::downgrade(&lock(&mgr.registry).sessions[&started.session_id]);
+        let slots = Arc::clone(&mgr.process_slots);
+        assert_eq!(slots.available_permits(), 0);
+        drop(mgr);
+        assert!(
+            entry.upgrade().is_none(),
+            "an idle pump must not retain the registry or session"
+        );
+        let permit = tokio::time::timeout(Duration::from_secs(3), slots.acquire())
+            .await
+            .expect("supervisor finishes process cleanup")
+            .expect("process slot remains open");
+        drop(permit);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    // Replace the subscribed consumer without scheduling its background task. This models
+    // a normal event pump that has not yet been scheduled while RPC keeps reading Pi.
+    fn delay_event_pump(
+        mgr: &SessionManager,
+        session_id: &str,
+    ) -> (Arc<SessionEntry>, Arc<RpcClient>, Arc<ProcessEvents>) {
+        let entry = lock(&mgr.registry).sessions[session_id].clone();
+        let (client, events, old) = {
+            let mut lc = lock(&entry.lifecycle);
+            let SessionLifecycle::Active(active) = &mut *lc else {
+                panic!("expected active session");
+            };
+            let client = Arc::clone(&active.client);
+            let events = Arc::new(ProcessEvents::new(&client));
+            let old = std::mem::replace(&mut active.events, Arc::clone(&events));
+            (client, events, old)
+        };
+        old.signal.notify_waiters();
+        (entry, client, events)
+    }
+
+    #[tokio::test]
+    async fn a_normal_output_burst_reports_a_broadcast_gap_once() {
+        let tmp = TempDir::new("broadcast-gap");
+        let script = MOCK_SESSION_PI.replace(
+            "    case \"clear_queue\":",
+            r#"    case "bash":
+      for (let index = 0; index < 600; index++) {
+        send({ type: "bash_execution_update", command: cmd.command, output: "chunk " + index + "\n" });
+      }
+      send({ id: cmd.id, type: "response", command: "bash", success: true, data: { exitCode: 0 } });
+      return;
+    case "clear_queue":"#,
+        );
+        let mgr = test_manager(&tmp, &script, 1);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        let (_, client, _) = delay_event_pump(&mgr, &started.session_id);
+        client
+            .bash("ordinary output burst", true)
+            .await
+            .expect("bash");
+        let result = mgr
+            .rpc_call("owner", &started.session_id, poll_action(0))
+            .await
+            .expect("flush delayed output");
+        assert_eq!(result.state, SessionState::Idle);
+        assert!(result.dropped_before_cursor);
+        assert!(result.text.contains("output may be incomplete"));
+        assert!(result.text.contains("chunk 599"));
+        assert!(result.text.contains("[bash exit 0]"));
+        let next = mgr
+            .rpc_call("owner", &started.session_id, poll_action(0))
+            .await
+            .expect("next poll");
+        assert!(!next.dropped_before_cursor);
+        assert!(next.text.is_empty());
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn idle_poll_flushes_completed_output_before_the_background_pump_runs() {
+        let tmp = TempDir::new("output-flush");
+        let mgr = test_manager(&tmp, &completion_mock(), 1);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        let (entry, client, events) = delay_event_pump(&mgr, &started.session_id);
+
+        client
+            .prompt("queued tail", &[], None)
+            .await
+            .expect("prompt");
+        wait_for_turn_or_ui(&client, Duration::from_secs(3)).await;
+        assert!(client.snapshot().is_idle());
+        assert!(
+            lock(&entry.log)
+                .peek_slice(
+                    &ReaderKey::Default {
+                        mcp_session: "owner".to_string()
+                    },
+                    ReadOptions::default(),
+                )
+                .text
+                .is_empty(),
+            "the background consumer has not applied the queued output"
+        );
+        assert!(!lock(&events.receiver).is_empty());
+        let prompt = mgr
+            .rpc_call("owner", &started.session_id, poll_action(0))
+            .await
+            .expect("idle poll");
+        assert_eq!(prompt.state, SessionState::Idle);
+        assert_eq!(prompt.text, "reply:queued tail");
+
+        client.compact(None).await.expect("compact");
+        wait_for_turn_or_ui(&client, Duration::from_secs(3)).await;
+        let compact = mgr
+            .rpc_call("owner", &started.session_id, poll_action(0))
+            .await
+            .expect("completed compact poll");
+        assert_eq!(compact.state, SessionState::Idle);
+        assert!(compact.text.contains("compacted result"));
+
+        client.bash("printf output", true).await.expect("bash");
+        wait_for_turn_or_ui(&client, Duration::from_secs(3)).await;
+        let bash = mgr
+            .rpc_call("owner", &started.session_id, poll_action(0))
+            .await
+            .expect("completed bash poll");
+        assert_eq!(bash.state, SessionState::Idle);
+        assert!(bash.text.contains("[bash exit 0]"));
+        assert!(
+            mgr.rpc_call("owner", &started.session_id, poll_action(0))
+                .await
+                .expect("no replay")
+                .text
+                .is_empty()
+        );
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn prompt_boundary_flushes_the_previous_turn_before_anchoring() {
+        let tmp = TempDir::new("prompt-boundary-flush");
+        let mgr = test_manager(&tmp, MOCK_SESSION_PI, 1);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        let (_, client, _) = delay_event_pump(&mgr, &started.session_id);
+        client
+            .prompt("previous turn", &[], None)
+            .await
+            .expect("previous prompt");
+        wait_for_turn_or_ui(&client, Duration::from_secs(3)).await;
+        let result = mgr
+            .rpc_call(
+                "owner",
+                &started.session_id,
+                RpcAction::Prompt {
+                    message: "next turn".to_string(),
+                    images: Vec::new(),
+                    streaming_behavior: None,
+                    wait_ms: Some(3_000),
+                    max_bytes: None,
+                    truncate: TruncateMode::HeadTail,
+                    include_thinking: false,
+                },
+            )
+            .await
+            .expect("next prompt");
+        assert_eq!(result.state, SessionState::Idle);
+        assert_eq!(result.text, "reply:next turn");
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn late_old_process_events_cannot_change_the_resumed_generation() {
+        let tmp = TempDir::new("old-process-events");
+        let mgr = test_manager(&tmp, MOCK_SESSION_PI, 1);
+        let started = mgr
+            .start_session(
+                "owner",
+                StartSessionRequest {
+                    name: Some("worker".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("start");
+        let (entry, old_client, old_events) = delay_event_pump(&mgr, &started.session_id);
+        old_client
+            .prompt("old generation", &[], None)
+            .await
+            .expect("old prompt");
+        wait_for_turn_or_ui(&old_client, Duration::from_secs(3)).await;
+        {
+            let mut lc = lock(&entry.lifecycle);
+            let SessionLifecycle::Active(active) = &mut *lc else {
+                panic!("active");
+            };
+            active.draining = true;
+            active.draining_for_update = true;
+        }
+        let report = old_client
+            .drain(Duration::from_secs(2), Duration::from_secs(2))
+            .await;
+        assert!(old_client.snapshot().exited);
+        assert!(!lock(&old_events.receiver).is_empty());
+        // Install the retained metadata before allowing this queued old consumer to run.
+        // Production drains the queue first; the identity check also protects a late caller.
+        {
+            let mut lc = lock(&entry.lifecycle);
+            let SessionLifecycle::Active(active) = &*lc else {
+                panic!("old active");
+            };
+            let state = report.latest_state.unwrap_or_else(|| old_client.pi_state());
+            *lc = SessionLifecycle::Suspended(SuspendedSession {
+                cwd: active.cwd.clone(),
+                session_file: state.session_file.clone().expect("persisted session"),
+                sanitized_args: sanitize_args_for_resume(&active.raw_args),
+                env: active.env.clone(),
+                agent_dir: active.agent_dir.clone(),
+                approve: active.approve,
+                last_pi_state: state,
+            });
+        }
+        let resumed = mgr
+            .rpc_call("owner", "worker", poll_action(0))
+            .await
+            .expect("resume");
+        assert!(resumed.resumed_after_update);
+        assert_eq!(resumed.state, SessionState::Idle);
+        assert!(!flush_events(
+            &entry,
+            &mgr.registry,
+            &mgr.event_bus,
+            &old_events
+        ));
+        apply_event(
+            &entry,
+            &mgr.registry,
+            &mgr.event_bus,
+            &old_events,
+            RpcEvent::Exited {
+                exit_code: Some(0),
+                signal: None,
+                diagnostics: String::new(),
+            },
+        );
+        assert!(old_events.stopped.load(Ordering::Acquire));
+        assert_eq!(entry.summary().state, SessionState::Idle);
+        assert_eq!(
+            entry.summary().pi_session_id.as_deref(),
+            Some("resumed-sid")
+        );
+        assert!(!entry.exit_emitted.load(Ordering::Acquire));
+        assert_eq!(
+            lock(&mgr.registry).aliases.get("worker"),
+            Some(&started.session_id)
+        );
+        assert!(
+            mgr.rpc_call("owner", "worker", poll_action(0))
+                .await
+                .expect("current poll")
+                .text
+                .is_empty()
+        );
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn zero_wait_returns_before_ack_then_poll_delivers_handled_output_once() {
+        let tmp = TempDir::new("zero-wait-before-ack");
+        let mgr = test_manager(&tmp, &preflight_mock(), 1);
+        let started = mgr
+            .start_session(
+                "owner",
+                StartSessionRequest {
+                    prompt: Some("pending-ack".to_string()),
+                    wait_ms: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("start returns before the withheld ACK");
+        assert_eq!(started.state, SessionState::Running);
+        assert!(started.disposition.is_none());
+        assert_eq!(started.output.as_deref(), Some(""));
+        let (_, client, _) = delay_event_pump(&mgr, &started.session_id);
+        client
+            .raw_rpc(json!({"type": "release_prompt"}))
+            .await
+            .expect("release start ACK");
+        let completed = mgr
+            .rpc_call("owner", &started.session_id, poll_action(0))
+            .await
+            .expect("flush handled output after ACK");
+        assert_eq!(completed.state, SessionState::Idle);
+        assert_eq!(completed.text, "preflight completed");
+        assert!(
+            mgr.rpc_call("owner", &started.session_id, poll_action(0))
+                .await
+                .expect("no start replay")
+                .text
+                .is_empty()
+        );
+
+        let submitted = mgr
+            .rpc_call(
+                "owner",
+                &started.session_id,
+                prompt_action("pending-ack", 0),
+            )
+            .await
+            .expect("prompt returns before its withheld ACK");
+        assert_eq!(submitted.state, SessionState::Running);
+        assert!(submitted.data.is_none());
+        assert!(submitted.text.is_empty());
+        client
+            .raw_rpc(json!({"type": "release_prompt"}))
+            .await
+            .expect("release prompt ACK");
+        let completed = mgr
+            .rpc_call("owner", &started.session_id, poll_action(0))
+            .await
+            .expect("flush next handled output after ACK");
+        assert_eq!(completed.state, SessionState::Idle);
+        assert_eq!(completed.text, "preflight completed");
+        assert!(
+            mgr.rpc_call("owner", &started.session_id, poll_action(0))
+                .await
+                .expect("no prompt replay")
+                .text
+                .is_empty()
+        );
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn handled_acknowledgements_flush_output_without_waiting_for_a_turn() {
+        let tmp = TempDir::new("handled-prompt-flush");
+        let script = MOCK_SESSION_PI.replace(
+            "      send({ id: cmd.id, type: \"response\", command: \"prompt\", success: true, data: { disposition: \"started\" } });",
+            r#"      send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "handled:" + cmd.message }], stopReason: "stop" } });
+      send({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } });
+      return;"#,
+        );
+        let mgr = test_manager(&tmp, &script, 1);
+        let started = mgr
+            .start_session(
+                "owner",
+                StartSessionRequest {
+                    prompt: Some("start".to_string()),
+                    wait_ms: Some(3_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("start handled prompt");
+        assert_eq!(started.state, SessionState::Idle);
+        assert_eq!(started.output.as_deref(), Some("handled:start"));
+        let (_, _, _) = delay_event_pump(&mgr, &started.session_id);
+        let result = mgr
+            .rpc_call(
+                "owner",
+                &started.session_id,
+                RpcAction::Prompt {
+                    message: "next".to_string(),
+                    images: Vec::new(),
+                    streaming_behavior: None,
+                    wait_ms: Some(3_000),
+                    max_bytes: None,
+                    truncate: TruncateMode::HeadTail,
+                    include_thinking: false,
+                },
+            )
+            .await
+            .expect("handled prompt");
+        assert_eq!(result.state, SessionState::Idle);
+        assert_eq!(result.text, "handled:next");
+        assert!(
+            mgr.rpc_call("owner", &started.session_id, poll_action(0))
+                .await
+                .expect("no handled replay")
+                .text
+                .is_empty()
+        );
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn zero_wait_commands_show_pending_work_and_completed_results_are_text() {
+        let tmp = TempDir::new("command-results");
+        let mgr = test_manager(&tmp, &completion_mock(), 1);
+        let started = mgr
+            .start_session("owner", StartSessionRequest::default())
+            .await
+            .expect("start");
+        let sid = &started.session_id;
+
+        let compact = mgr
+            .rpc_call("owner", sid, compact_action(0, None))
+            .await
+            .expect("compact");
+        assert_eq!(compact.state, SessionState::Compacting);
+        let completed = mgr
+            .rpc_call("owner", sid, poll_action(5_000))
+            .await
+            .expect("poll compact");
+        assert!(
+            completed.text.contains("compacted result"),
+            "{}",
+            completed.text
+        );
+        assert!(
+            mgr.rpc_call("owner", sid, poll_action(0))
+                .await
+                .expect("no replay")
+                .text
+                .is_empty()
+        );
+
+        let immediate = mgr
+            .rpc_call("owner", sid, compact_action(5_000, None))
+            .await
+            .expect("completed compact");
+        assert!(immediate.text.contains("compacted result"));
+        assert!(
+            mgr.rpc_call("owner", sid, poll_action(0))
+                .await
+                .expect("no duplicate completion")
+                .text
+                .is_empty()
+        );
+        let bounded = mgr
+            .rpc_call("owner", sid, compact_action(5_000, Some(100)))
+            .await
+            .expect("bounded compact");
+        assert!(bounded.truncated);
+        assert!(bounded.text.len() <= 100);
+
+        let bash = mgr
+            .rpc_call(
+                "owner",
+                sid,
+                RpcAction::Bash {
+                    command: "printf output".to_string(),
+                    exclude_from_context: true,
+                    wait_ms: Some(0),
+                    max_bytes: None,
+                    truncate: TruncateMode::HeadTail,
+                    include_thinking: false,
+                },
+            )
+            .await
+            .expect("bash");
+        assert_eq!(bash.state, SessionState::RunningBash);
+        let completed = mgr
+            .rpc_call("owner", sid, poll_action(5_000))
+            .await
+            .expect("poll bash");
+        assert!(
+            completed.text.contains("[bash exit 0]"),
+            "state={:?}, text={:?}",
+            completed.state,
+            completed.text
+        );
+
+        let failed = mgr
+            .rpc_call(
+                "owner",
+                sid,
+                RpcAction::Compact {
+                    custom_instructions: Some("unavailable provider".to_string()),
+                    wait_ms: Some(0),
+                    max_bytes: None,
+                    truncate: TruncateMode::HeadTail,
+                    include_thinking: false,
+                },
+            )
+            .await
+            .expect("background compaction admitted");
+        assert_eq!(failed.state, SessionState::Compacting);
+        let failed = mgr
+            .rpc_call("owner", sid, poll_action(5_000))
+            .await
+            .expect("poll compaction failure");
+        assert!(failed.text.contains("[compact error] provider unavailable"));
+
+        let cleared = mgr
+            .rpc_call("owner", sid, RpcAction::ClearQueue)
+            .await
+            .expect("clear queue");
+        assert!(cleared.text.contains("visible steering"));
+        assert!(cleared.text.contains("visible follow-up"));
+        assert!(cleared.text.len() <= DEFAULT_MAX_BYTES);
+
+        mgr.rpc_call(
+            "owner",
+            sid,
+            RpcAction::SetModel {
+                provider: "mock-provider".to_string(),
+                model_id: "changed-model".to_string(),
+                thinking_level: Some("high".to_string()),
+            },
+        )
+        .await
+        .expect("set model and thinking");
+        let summary = mgr
+            .list_sessions(SessionStateFilter::Active, None)
+            .remove(0);
+        assert_eq!(
+            summary.model.as_deref(),
+            Some("mock-provider/changed-model")
+        );
+        assert_eq!(summary.thinking_level.as_deref(), Some("high"));
+        mgr.rpc_call(
+            "owner",
+            sid,
+            RpcAction::RawRpc {
+                payload: json!({"type": "new_session"}),
+            },
+        )
+        .await
+        .expect("raw session mutation refresh");
+        assert_eq!(
+            mgr.list_sessions(SessionStateFilter::Active, None)[0]
+                .session_file
+                .as_deref(),
+            Some("/tmp/new-pi-session.jsonl")
+        );
+        mgr.shutdown_all().await;
+    }
 
     #[tokio::test]
     async fn start_prompt_update_drain_lazy_respawn_and_close_suspended() {

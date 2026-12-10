@@ -7,16 +7,18 @@ The calling agent acts as Pi's administrator: managing sessions, driving RPC tur
 ## Features
 
 - **Four focused MCP tools**:
-  - `pi_session`: session lifecycle (`start`, `list`, `close`, `kill`) with optional one-call `prompt` + `waitMs`, human-readable `name` aliases, and pre-spawn CLI flag validation.
+  - `pi_session`: session lifecycle (`start`, `list`, `close`, `kill`) with optional one-call `prompt` + `waitMs`, human-readable `name` aliases, and pre-spawn CLI flag validation. Aliases must not overlap a retained session ID or its `<sessionId>.<reader>` namespace; other `pi-` names remain valid.
   - `pi_rpc`: stateful RPC control (`prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `poll`, `ui_respond`, `get_state`, `get_messages`, `set_model`, `compact`, `bash`, `abort_bash`) plus universal `raw_rpc` passthrough for any current or future Pi RPC command.
   - `pi_cli`: non-interactive harness CLI (`install`, `remove`, `update`, `list`, `auth`, `mcp`, `help`, `version`, `list_models`, `docs`) with pre-spawn TUI guards (`config`, `auth login`, `mcp login`).
   - `pi_config`: operator-first `agentDir` file management (`info`, `list`, `read`, `write`, `edit`, `delete`) with strict path confinement to `agentDir`, no heuristic redaction or allowlist filtering, a strict JSON syntax rail (with UTF-8 BOM tolerance and `force: true` override) for `settings.json`, `auth.json`, `models.json`, and `mcp.json`, and optional `expectedSha256` optimistic concurrency.
 - **Self-discovery via MCP Resources**: `pi://help`, `pi://version`, `pi://models`, `pi://extensions`, `pi://mcp`, `pi://docs`, and `pi://docs/{name}` (with `pi_cli(action="docs")` as a fallback for clients without MCP Resources support).
+- **Prompt and UI waits**: `prompt` and a start's optional prompt share one `waitMs` budget for Pi's acknowledgement and the turn, starting when the request is enqueued. Blocking UI can return before acknowledgement; a zero or elapsed budget can return while acknowledgement is pending, without claiming a disposition. Late rejections remain available through `poll` and `pi.error`. Typed `steer` and `follow_up` also return for pending UI or after a `30000` ms acknowledgement budget.
+- **Bounded output with explicit gaps**: per-session `16 MiB` logs and `maxBytes` response limits. A response marks output as incomplete when its reader crosses a recorded gap or falls behind the retained log; gap notices include skipped event counts. Start, close, and kill retain the header marker even when the notice is absent from the response body. A log entry shortened to fit the ring remains marked truncated until its reader commits past it.
 - **Flexible transports**:
   - Session-scoped **stdio** (default; terminates spawned Pi child process trees when stdio closes).
   - **Shared local daemon** (`PI_MCP_DAEMON=on`) over a private Unix domain socket or owner-only Windows named pipe so Pi sessions survive client disconnects.
   - **Streamable HTTP** (`pi-mcp daemon run --http <addr>`) serving `/mcp` (bearer-authenticated) and `/healthz`.
-- **SEP-3415 MCP Events (`2026-07-28`) with strict `2025-11-25` isolation**: exposes `events/list`, `events/poll`, and `events/stream` for `pi.turn_settled`, `pi.ui_request`, `pi.session_exited`, and `pi.error` on `>= 2026-07-28` sessions, while hiding all `2026-07-28` capability fingerprints and returning `-32601` for Events methods on `<= 2025-11-25` clients. Supports both stateful (`initialize`) and stateless (`server/discover`) lifecycles, plus `PI_MCP_HTTP_STATELESS=true` for legacy HTTP clients without `Mcp-Session-Id`.
+- **SEP-3415 MCP Events (`2026-07-28`) with strict `2025-11-25` isolation**: exposes `events/list`, `events/poll`, and `events/stream` for `pi.turn_settled`, `pi.ui_request`, `pi.session_exited`, and `pi.error` on `>= 2026-07-28` sessions, while hiding all `2026-07-28` capability fingerprints and returning `-32601` for Events methods on `<= 2025-11-25` clients. Supports both stateful (`initialize`) and stateless (`server/discover`) lifecycles, plus `PI_MCP_HTTP_STATELESS=true` for legacy HTTP clients without `Mcp-Session-Id`. The event ring retains at most `4096` records / `8 MiB`. An oversized single event is skipped; earlier cursors reset with `truncated: true`, and live streams signal the gap before continuing with later events.
 - **Graceful `pi_cli(action="update")` drain and transparent lazy respawn**: full/self updates acquire an exclusive update gate, cancel pending extension UI dialogs, clear queued messages, abort active turns/bash, capture each session's latest `sessionFile`, cleanly terminate child process trees to release binary locks, record in-memory `SuspendedSession` entries, run `pi update`, and transparently respawn suspended sessions on the next `pi_rpc` call.
 
 ## Quick start
@@ -75,7 +77,7 @@ Set `PI_MCP_DAEMON=on` to keep Pi RPC sessions alive across stdio client reconne
 }
 ```
 
-Manage the background daemon with `pi-mcp daemon start`, `pi-mcp daemon status`, and `pi-mcp daemon stop`.
+Manage the background daemon with `pi-mcp daemon start`, `pi-mcp daemon status`, and `pi-mcp daemon stop`. On Unix, startup is exclusive per namespace; after an unexpected exit, a later start can recover the stale socket once the OS releases the daemon ownership lock.
 
 ### Streamable HTTP
 
@@ -114,7 +116,12 @@ python3 scripts/ci/run-tests.py
 
 On Windows, invoke `python scripts/ci/run-tests.py`.
 
-For end-to-end verification against a real `@earendil-works/pi-coding-agent` installation without paid LLM API calls, run `pi-mcp` inside an ephemeral Docker container (`docker run --rm`, mounting the repository read-only) with a local OpenAI-compatible mock LLM endpoint, exercising both stdio and Streamable HTTP transports (and optional `oauth2-mcp-gateway` / `mcp-hookd` interop).
+The real-Pi Docker suite builds `pi-mcp` from the repository and copies the E2E scripts into the image. It runs `@earendil-works/pi-coding-agent@1.8.0` with a local OpenAI-compatible mock LLM endpoint and the suite's Node MCP client, covering stdio and Streamable HTTP without paid LLM API calls. Build the image and run it in an ephemeral container:
+
+```bash
+docker build -f tests/e2e-docker/Dockerfile -t pi-mcp-e2e .
+docker run --rm pi-mcp-e2e
+```
 
 See [`docs/design.md`](docs/design.md) for the full architecture, FR-DP module boundaries, RPC state machine, and SEP-3415 event contracts.
 

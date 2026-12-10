@@ -30,8 +30,10 @@ use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) const STDIO_MAX_LINE_BYTES: usize = 16 << 20;
 
@@ -68,24 +70,6 @@ where
     }
 }
 
-async fn discard_to_newline<R>(reader: &mut BufReader<R>) -> io::Result<()>
-where
-    R: AsyncRead + Unpin,
-{
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(());
-        }
-        let newline = available.iter().position(|&b| b == b'\n');
-        let take = newline.map_or(available.len(), |idx| idx + 1);
-        reader.consume(take);
-        if newline.is_some() {
-            return Ok(());
-        }
-    }
-}
-
 const SERVER_INSTRUCTIONS: &str = "\
 pi-mcp exposes the Pi coding agent (`pi --mode rpc` and non-interactive CLI) as an operator-controlled MCP service.\n\
 Tools: `pi_session` (start/list/close/kill), `pi_rpc` (prompt/poll/steer/follow_up/abort/clear_queue/ui_respond/get_state/get_messages/set_model/compact/bash/abort_bash/raw_rpc), `pi_cli` (harness CLI + docs fallback + graceful update), `pi_config` (agentDir files).\n\
@@ -101,7 +85,6 @@ pub struct PiMcpServer {
     pub(crate) instructions: Arc<str>,
     pub(crate) daemon_mode: bool,
     pub(crate) legacy_session: Arc<AtomicBool>,
-    pub(crate) stateless_http: bool,
     pub(crate) mcp_session_id: Arc<str>,
     pub(crate) cli_command_override: Option<PiCommand>,
 }
@@ -124,7 +107,6 @@ impl PiMcpServer {
             instructions: Arc::from(SERVER_INSTRUCTIONS),
             daemon_mode,
             legacy_session: Arc::new(AtomicBool::new(false)),
-            stateless_http: false,
             mcp_session_id: mcp_session_id.into(),
             cli_command_override: None,
         }
@@ -137,10 +119,9 @@ impl PiMcpServer {
         cloned
     }
 
-    pub(crate) fn for_http_request(&self, is_legacy: bool, stateless: bool) -> Self {
+    pub(crate) fn for_http_request(&self, is_legacy: bool) -> Self {
         let mut cloned = self.clone();
         cloned.legacy_session = Arc::new(AtomicBool::new(is_legacy));
-        cloned.stateless_http = stateless;
         cloned
     }
 
@@ -197,10 +178,15 @@ impl ServerHandler for PiMcpServer {
 
     async fn discover(
         &self,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<DiscoverResult, ErrorData> {
         let mut info = self.get_info();
-        attach_events_capability(&mut info.capabilities);
+        if context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
+        {
+            attach_events_capability(&mut info.capabilities);
+        }
         Ok(DiscoverResult::from_server_info(
             self.supported_protocol_versions().into_owned(),
             info.with_instructions(self.instructions.as_ref()),
@@ -306,7 +292,10 @@ fn attach_events_capability(capabilities: &mut ServerCapabilities) {
 pub(crate) struct JsonRpcStreamTransport<R, W> {
     read: BufReader<R>,
     prefetched: Option<String>,
+    pending_line: Vec<u8>,
+    discarding_line: bool,
     write: Arc<Mutex<W>>,
+    closed: CancellationToken,
 }
 
 impl<R, W> JsonRpcStreamTransport<R, W>
@@ -317,7 +306,10 @@ where
         Self {
             read: BufReader::new(read),
             prefetched: None,
+            pending_line: Vec::new(),
+            discarding_line: false,
             write: Arc::new(Mutex::new(write)),
+            closed: CancellationToken::new(),
         }
     }
 
@@ -329,7 +321,45 @@ where
         Self {
             read,
             prefetched,
+            pending_line: Vec::new(),
+            discarding_line: false,
             write: Arc::new(Mutex::new(write)),
+            closed: CancellationToken::new(),
+        }
+    }
+
+    async fn read_line(&mut self) -> io::Result<BoundedLine> {
+        loop {
+            let available = self.read.fill_buf().await?;
+            if available.is_empty() {
+                if self.pending_line.is_empty() || self.discarding_line {
+                    return Ok(BoundedLine::Eof);
+                }
+                return Ok(String::from_utf8(std::mem::take(&mut self.pending_line))
+                    .map(BoundedLine::Line)
+                    .unwrap_or(BoundedLine::InvalidUtf8));
+            }
+            let newline = available.iter().position(|&byte| byte == b'\n');
+            let take = newline.map_or(available.len(), |index| index + 1);
+            if self.discarding_line {
+                self.read.consume(take);
+                self.discarding_line = newline.is_none();
+                continue;
+            }
+            let bytes = self.pending_line.len().saturating_add(take);
+            if bytes > STDIO_MAX_LINE_BYTES {
+                self.pending_line.clear();
+                self.read.consume(take);
+                self.discarding_line = newline.is_none();
+                return Ok(BoundedLine::Oversized(bytes));
+            }
+            self.pending_line.extend_from_slice(&available[..take]);
+            self.read.consume(take);
+            if newline.is_some() {
+                return Ok(String::from_utf8(std::mem::take(&mut self.pending_line))
+                    .map(BoundedLine::Line)
+                    .unwrap_or(BoundedLine::InvalidUtf8));
+            }
         }
     }
 }
@@ -346,13 +376,22 @@ where
         item: TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let write = Arc::clone(&self.write);
+        let closed = self.closed.clone();
         async move {
             let mut line = serde_json::to_string(&item)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
             line.push('\n');
-            let mut guard = write.lock().await;
-            guard.write_all(line.as_bytes()).await?;
-            guard.flush().await
+            tokio::select! {
+                biased;
+                _ = closed.cancelled() => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe, "JSON-RPC transport closed",
+                )),
+                result = async {
+                    let mut guard = write.lock().await;
+                    guard.write_all(line.as_bytes()).await?;
+                    guard.flush().await
+                } => result,
+            }
         }
     }
 
@@ -361,11 +400,10 @@ where
             let line = if let Some(first) = self.prefetched.take() {
                 first
             } else {
-                match read_bounded_line(&mut self.read, STDIO_MAX_LINE_BYTES).await {
+                match self.read_line().await {
                     Ok(BoundedLine::Line(s)) => s,
                     Ok(BoundedLine::Oversized(bytes)) => {
                         eprintln!("pi-mcp: ignoring oversized JSON-RPC line (>={bytes} bytes)");
-                        let _ = discard_to_newline(&mut self.read).await;
                         continue;
                     }
                     Ok(BoundedLine::InvalidUtf8) => {
@@ -390,12 +428,8 @@ where
     }
 
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        let write = Arc::clone(&self.write);
-        async move {
-            let mut guard = write.lock().await;
-            let _ = guard.flush().await;
-            Ok(())
-        }
+        self.closed.cancel();
+        std::future::ready(Ok(()))
     }
 }
 
@@ -422,6 +456,8 @@ With no arguments, pi-mcp serves MCP over stdio (set PI_MCP_DAEMON=on to bridge 
         [] => {
             let rt = tokio::runtime::Runtime::new()?;
             let res = rt.block_on(serve_stdio(config));
+            // Tokio's standard-input/output workers cannot cancel an OS pipe read or write.
+            rt.shutdown_timeout(Duration::from_secs(1));
             res?;
             Ok(())
         }

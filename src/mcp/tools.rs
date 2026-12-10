@@ -232,9 +232,9 @@ pub struct PiConfigParams {
     pub action: String,
     /// Path relative to `agentDir` (optional for `list`; required for `read`/`write`/`edit`/`delete`).
     pub path: Option<String>,
-    /// Recursion depth for `list` (default `2`).
+    /// Recursion depth for `list` (default `2`; `0` returns no entries).
     pub depth: Option<usize>,
-    /// Max entries returned by `list` (default `200`).
+    /// Max entries returned by `list` (default `200`; `0` returns no entries).
     pub max_entries: Option<usize>,
     /// 1-based start line for `read`.
     pub offset: Option<usize>,
@@ -297,9 +297,13 @@ impl PiMcpServer {
                     truncate: params.truncate.unwrap_or_default().into(),
                     include_thinking: params.include_thinking.unwrap_or(false),
                 };
-                match self.sessions.start_session(&mcp_sid, req).await {
-                    Ok(out) => text_ok(render::render_start_session(&out)),
-                    Err(err) => text_err(err.to_string()),
+                tokio::select! {
+                    biased;
+                    _ = context.ct.cancelled() => text_err("request cancelled".to_string()),
+                    result = self.sessions.start_session(&mcp_sid, req) => match result {
+                        Ok(out) => text_ok(render::render_start_session(&out)),
+                        Err(err) => text_err(err.to_string()),
+                    },
                 }
             }
             "list" => {
@@ -496,11 +500,27 @@ impl PiMcpServer {
             }
         };
 
-        match self
-            .sessions
-            .rpc_call(&mcp_sid, &params.session, action)
-            .await
-        {
+        // Cancel cursor waits before they consume unseen output. Other admitted commands
+        // finish their state synchronization even when rmcp discards the cancelled reply.
+        let cancel_cursor_wait = matches!(
+            &action,
+            RpcAction::Prompt { .. }
+                | RpcAction::Poll { .. }
+                | RpcAction::UiRespond { .. }
+                | RpcAction::Compact { .. }
+                | RpcAction::Bash { .. }
+        );
+        let call = self.sessions.rpc_call(&mcp_sid, &params.session, action);
+        let result = if cancel_cursor_wait {
+            tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => return text_err("request cancelled".to_string()),
+                result = call => result,
+            }
+        } else {
+            call.await
+        };
+        match result {
             Ok(out) => text_ok(render::render_rpc_output(&out)),
             Err(err) => text_err(err.to_string()),
         }

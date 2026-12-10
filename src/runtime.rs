@@ -6,7 +6,7 @@ mod process;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -133,9 +133,6 @@ pub struct EnvConfig {
     pub max_sessions: usize,
 }
 
-/// Alias for [`EnvConfig`].
-pub type RuntimeEnv = EnvConfig;
-
 impl Default for EnvConfig {
     fn default() -> Self {
         Self {
@@ -171,7 +168,7 @@ impl EnvConfig {
 
         let pi_bin = get_str("PI_MCP_BIN").map(|s| expand_tilde_with(Path::new(&s), &get_env));
         let agent_dir =
-            get_str("PI_MCP_AGENT_DIR").map(|s| expand_tilde_with(Path::new(&s), &get_env));
+            get_str("PI_MCP_AGENT_DIR").map(|s| resolve_directory_with(Path::new(&s), &get_env));
         let daemon = get_str("PI_MCP_DAEMON").is_some_and(|v| parse_bool_flag(&v));
         let namespace = get_str("PI_MCP_NAMESPACE");
         let http_tokens = get_str("PI_MCP_HTTP_TOKEN")
@@ -207,10 +204,10 @@ impl EnvConfig {
         if let Some(path) = explicit
             && !path.as_os_str().is_empty()
         {
-            return expand_tilde(path);
+            return resolve_directory_with(path, &|key| env::var_os(key));
         }
         if let Some(path) = &self.agent_dir {
-            return path.clone();
+            return resolve_directory_with(path, &|key| env::var_os(key));
         }
         resolve_agent_dir(None)
     }
@@ -278,8 +275,19 @@ where
     path.to_path_buf()
 }
 
+// Directory lookup remains infallible for configuration inspection. Invocation preparation
+// repeats absolute() fallibly so a missing launch cwd cannot silently change child path semantics.
+fn resolve_directory_with<F>(path: &Path, get_env: &F) -> PathBuf
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let expanded = expand_tilde_with(path, get_env);
+    std::path::absolute(&expanded).unwrap_or(expanded)
+}
+
 /// Resolve Pi's `agentDir` with precedence:
 /// `explicit` > `PI_MCP_AGENT_DIR` > `PI_CODING_AGENT_DIR` > `~/.pi/agent`.
+/// Relative paths are anchored to the server's launch working directory.
 pub fn resolve_agent_dir(explicit: Option<&Path>) -> PathBuf {
     resolve_agent_dir_with(explicit, &|k| env::var_os(k))
 }
@@ -291,18 +299,18 @@ where
     if let Some(path) = explicit
         && !path.as_os_str().is_empty()
     {
-        return expand_tilde_with(path, get_env);
+        return resolve_directory_with(path, get_env);
     }
     for key in ["PI_MCP_AGENT_DIR", "PI_CODING_AGENT_DIR"] {
         if let Some(val) = get_env(key) {
             let trimmed = val.to_string_lossy().trim().to_string();
             if !trimmed.is_empty() {
-                return expand_tilde_with(Path::new(&trimmed), get_env);
+                return resolve_directory_with(Path::new(&trimmed), get_env);
             }
         }
     }
     let home = home_dir_with(get_env).unwrap_or_else(|| PathBuf::from("."));
-    home.join(".pi").join("agent")
+    resolve_directory_with(&home.join(".pi").join("agent"), get_env)
 }
 
 /// Resolve Pi's session directory: `$PI_CODING_AGENT_SESSION_DIR` or `<agent_dir>/sessions`.
@@ -317,10 +325,10 @@ where
     if let Some(val) = get_env("PI_CODING_AGENT_SESSION_DIR") {
         let trimmed = val.to_string_lossy().trim().to_string();
         if !trimmed.is_empty() {
-            return expand_tilde_with(Path::new(&trimmed), get_env);
+            return resolve_directory_with(Path::new(&trimmed), get_env);
         }
     }
-    agent_dir.join("sessions")
+    resolve_directory_with(&agent_dir.join("sessions"), get_env)
 }
 
 /// Resolved command specification for spawning `pi`.
@@ -349,7 +357,8 @@ impl PiCommand {
         args: &[String],
         caller_env: &BTreeMap<String, String>,
         include_agent_dir_flag: bool,
-    ) -> (Vec<OsString>, BTreeMap<String, String>) {
+    ) -> Result<(Vec<OsString>, BTreeMap<String, String>), RuntimeError> {
+        let mut agent_dir = std::path::absolute(expand_tilde(agent_dir))?;
         let mut argv = Vec::with_capacity(self.prefix_args.len() + args.len() + 2);
         argv.extend(self.prefix_args.iter().cloned());
 
@@ -357,8 +366,22 @@ impl PiCommand {
             argv.push(OsString::from("--agent-dir"));
             argv.push(agent_dir.as_os_str().to_os_string());
         }
-        for arg in args {
-            argv.push(OsString::from(arg));
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            if arg == "--agent-dir" {
+                argv.push(OsString::from(arg));
+                if let Some(value) = args.next() {
+                    agent_dir = std::path::absolute(expand_tilde(Path::new(value)))?;
+                    argv.push(agent_dir.as_os_str().to_os_string());
+                }
+            } else if let Some(value) = arg.strip_prefix("--agent-dir=") {
+                agent_dir = std::path::absolute(expand_tilde(Path::new(value)))?;
+                let mut flag = OsString::from("--agent-dir=");
+                flag.push(&agent_dir);
+                argv.push(flag);
+            } else {
+                argv.push(OsString::from(arg));
+            }
         }
 
         let mut env_map = BTreeMap::new();
@@ -368,12 +391,24 @@ impl PiCommand {
         for (k, v) in caller_env {
             env_map.insert(k.clone(), v.clone());
         }
+        if let Some(session_dir) = env_map
+            .get("PI_CODING_AGENT_SESSION_DIR")
+            .map(OsString::from)
+            .or_else(|| env::var_os("PI_CODING_AGENT_SESSION_DIR"))
+            .filter(|value| !value.is_empty())
+        {
+            let session_dir = std::path::absolute(expand_tilde(Path::new(&session_dir)))?;
+            env_map.insert(
+                "PI_CODING_AGENT_SESSION_DIR".to_string(),
+                session_dir.to_string_lossy().into_owned(),
+            );
+        }
         env_map.insert(
             "PI_CODING_AGENT_DIR".to_string(),
             agent_dir.to_string_lossy().into_owned(),
         );
 
-        (argv, env_map)
+        Ok((argv, env_map))
     }
 }
 
@@ -395,15 +430,16 @@ fn resolve_pi_command_with<F>(agent_dir: &Path, get_env: &F) -> Result<PiCommand
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    let candidate = locate_pi_executable_with(get_env)?;
+    let candidate = std::path::absolute(locate_pi_executable_with(get_env)?)?;
 
     if let Some(launcher) = detect_managed_launcher(&candidate) {
-        let node =
-            find_in_path_with("node", get_env).ok_or_else(|| RuntimeError::NodeNotFound {
+        let node = std::path::absolute(find_in_path_with("node", get_env).ok_or_else(|| {
+            RuntimeError::NodeNotFound {
                 launcher: launcher.clone(),
-            })?;
+            }
+        })?)?;
         let mut extra_env = Vec::new();
-        let install_dir = agent_dir.join("install");
+        let install_dir = std::path::absolute(agent_dir)?.join("install");
         if install_dir.is_dir() {
             extra_env.push((
                 "PI_MANAGED_INSTALL_ROOT".to_string(),
@@ -671,15 +707,10 @@ fn is_pi_package_dir(dir: &Path) -> bool {
     val.get("name").and_then(serde_json::Value::as_str) == Some(PI_PACKAGE_NAME)
 }
 
-/// Convenience helper for joining `OsStr` path lists in tests and cross-platform callers.
-pub fn format_display_path(path: &Path) -> String {
-    let os: &OsStr = path.as_os_str();
-    os.to_string_lossy().into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -865,12 +896,14 @@ mod tests {
         );
 
         // prepare_invocation propagates --agent-dir and PI_CODING_AGENT_DIR.
-        let (argv, env_out) = cmd.prepare_invocation(
-            &agent_dir,
-            &["--mode".to_string(), "rpc".to_string()],
-            &BTreeMap::new(),
-            true,
-        );
+        let (argv, env_out) = cmd
+            .prepare_invocation(
+                &agent_dir,
+                &["--mode".to_string(), "rpc".to_string()],
+                &BTreeMap::new(),
+                true,
+            )
+            .expect("prepare invocation");
         assert_eq!(argv[0], launcher.as_os_str());
         assert_eq!(argv[1], OsStr::new("--agent-dir"));
         assert_eq!(argv[2], agent_dir.as_os_str());
@@ -908,6 +941,65 @@ mod tests {
                 "invalid version {bad:?} must not resolve docs"
             );
         }
+    }
+
+    #[test]
+    fn relative_agent_directories_are_anchored_before_child_cwd_changes() {
+        let relative = Path::new("./relative-agent");
+        let absolute = std::path::absolute(relative).expect("absolute agent directory");
+        let lookup = env_map(&[("PI_MCP_AGENT_DIR", "./relative-agent")]);
+        assert_eq!(resolve_agent_dir_with(None, &lookup), absolute);
+        let config = EnvConfig::from_lookup(lookup);
+        assert_eq!(config.resolved_agent_dir(None), absolute);
+        assert_eq!(
+            EnvConfig::default().resolved_agent_dir(Some(relative)),
+            absolute
+        );
+
+        let command = PiCommand {
+            program: PathBuf::from("pi"),
+            prefix_args: Vec::new(),
+            extra_env: Vec::new(),
+            display_path: PathBuf::from("pi"),
+        };
+        for args in [
+            Vec::new(),
+            vec!["--agent-dir".to_string(), "./relative-agent".to_string()],
+            vec!["--agent-dir=./relative-agent".to_string()],
+        ] {
+            let (argv, environment) = command
+                .prepare_invocation(relative, &args, &BTreeMap::new(), true)
+                .expect("prepare invocation");
+            let expected = absolute.to_string_lossy();
+            assert_eq!(environment["PI_CODING_AGENT_DIR"], expected);
+            if args.len() == 1 {
+                assert_eq!(
+                    argv,
+                    vec![OsString::from(format!("--agent-dir={expected}"))]
+                );
+            } else {
+                assert_eq!(
+                    argv,
+                    vec![
+                        OsString::from("--agent-dir"),
+                        absolute.clone().into_os_string()
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn relative_executable_paths_are_resolved_before_spawn() {
+        let relative = Path::new("Cargo.toml");
+        let lookup = env_map(&[("PI_MCP_BIN", "./Cargo.toml")]);
+        let command =
+            resolve_pi_command_with(Path::new("."), &lookup).expect("resolve relative path");
+        assert_eq!(
+            command.program,
+            std::path::absolute(relative).expect("absolute program")
+        );
+        assert!(command.display_path.is_absolute());
     }
 
     #[test]

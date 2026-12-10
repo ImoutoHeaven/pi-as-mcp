@@ -38,6 +38,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: verify CI process cleanup (unix)
+        if: runner.os != 'Windows'
+        run: python3 -B scripts/ci/test_run_tests.py
+
+      - name: verify CI process cleanup (windows)
+        if: runner.os == 'Windows'
+        run: python -B scripts/ci/test_run_tests.py
+
       - name: cargo fmt --all -- --check
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check

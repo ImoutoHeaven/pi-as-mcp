@@ -41,6 +41,43 @@ pub const MAX_HEARTBEAT_MS: u64 = 30_000;
 const DEFAULT_BROADCAST_CAPACITY: usize = 1024;
 const ENTRY_FIXED_OVERHEAD: usize = 192;
 
+struct EventSizeCounter {
+    bytes: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for EventSizeCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes) {
+            self.exceeded = true;
+            return Err(std::io::Error::other("event exceeds retained byte limit"));
+        }
+        self.bytes += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn bounded_event_size(data: &Value, metadata_bytes: usize, max_bytes: usize) -> Option<usize> {
+    let mut counter = EventSizeCounter {
+        bytes: 0,
+        limit: max_bytes.checked_sub(metadata_bytes)?,
+        exceeded: false,
+    };
+    let serialized_len = match serde_json::to_writer(&mut counter, data) {
+        Ok(()) => counter.bytes,
+        Err(_) if counter.exceeded => return None,
+        // Preserve the existing fallback for a serialization error unrelated to the byte cap.
+        Err(_) => 256,
+    };
+    let bytes = metadata_bytes.saturating_add(serialized_len);
+    (bytes <= max_bytes).then_some(bytes)
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -406,10 +443,17 @@ impl EventRecord {
     }
 }
 
+#[derive(Clone)]
+enum BusMessage {
+    Event(Arc<EventRecord>),
+    Gap(u64),
+}
+
 struct BusState {
     ring: VecDeque<Arc<EventRecord>>,
     next_seq: u64,
     ring_bytes: usize,
+    last_gap_seq: u64,
 }
 
 impl BusState {
@@ -418,6 +462,7 @@ impl BusState {
             ring: VecDeque::new(),
             next_seq: 1,
             ring_bytes: 0,
+            last_gap_seq: 0,
         }
     }
 
@@ -458,7 +503,7 @@ pub struct EventStreamHandle {
     initial_seq: u64,
     initial_truncated: bool,
     backlog: VecDeque<Arc<EventRecord>>,
-    rx: broadcast::Receiver<Arc<EventRecord>>,
+    rx: broadcast::Receiver<BusMessage>,
     last_sent_seq: u64,
     pending_active: Option<u64>,
 }
@@ -483,7 +528,7 @@ impl EventStreamHandle {
         format_cursor(&self.bus.boot_epoch, self.last_sent_seq)
     }
 
-    /// Wait for the next matching event (or resync `Active` notice on broadcast lag).
+    /// Wait for the next matching event (or resync `Active` notice on an output gap).
     pub async fn next(&mut self) -> Option<StreamItem> {
         loop {
             if let Some(seq) = self.pending_active.take() {
@@ -500,7 +545,7 @@ impl EventStreamHandle {
             }
 
             match self.rx.recv().await {
-                Ok(rec) => {
+                Ok(BusMessage::Event(rec)) => {
                     if rec.seq <= self.last_sent_seq {
                         continue;
                     }
@@ -508,6 +553,11 @@ impl EventStreamHandle {
                         self.backlog.push_back(rec);
                     } else {
                         self.last_sent_seq = rec.seq;
+                    }
+                }
+                Ok(BusMessage::Gap(seq)) => {
+                    if seq > self.last_sent_seq {
+                        self.pending_active = Some(seq);
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -532,7 +582,7 @@ pub struct EventBus {
     max_streams: usize,
     active_streams: AtomicUsize,
     state: Mutex<BusState>,
-    tx: broadcast::Sender<Arc<EventRecord>>,
+    tx: broadcast::Sender<BusMessage>,
 }
 
 impl Default for EventBus {
@@ -935,7 +985,10 @@ impl EventBus {
         let Some((cursor_epoch, cursor_seq)) = parsed else {
             return CursorPosition::Fresh;
         };
-        if cursor_epoch != self.boot_epoch || cursor_seq > latest_seq {
+        if cursor_epoch != self.boot_epoch
+            || cursor_seq > latest_seq
+            || cursor_seq < state.last_gap_seq
+        {
             return CursorPosition::Reset { latest_seq };
         }
         let truncated = match state.oldest_seq() {
@@ -982,14 +1035,25 @@ impl EventBus {
         data: Value,
         now_ms: u64,
     ) -> String {
-        let serialized_len = serde_json::to_string(&data).map_or(256, |s| s.len());
-        let entry_bytes = ENTRY_FIXED_OVERHEAD
+        let metadata_bytes = ENTRY_FIXED_OVERHEAD
             .saturating_add(name.len())
             .saturating_add(session_id.len())
-            .saturating_add(session_name.as_ref().map_or(0, String::len))
-            .saturating_add(serialized_len);
+            .saturating_add(session_name.as_ref().map_or(0, String::len));
+        let entry_bytes = bounded_event_size(&data, metadata_bytes, self.max_bytes);
 
         let mut state = lock(&self.state);
+        let seq = state.next_seq;
+        state.next_seq = seq.saturating_add(1);
+        let cursor = format_cursor(&self.boot_epoch, seq);
+
+        // A single oversized event cannot fit even in an empty ring. Preserve the retained
+        // history and signal the skipped sequence without retaining or broadcasting its payload.
+        let Some(entry_bytes) = entry_bytes else {
+            state.last_gap_seq = seq;
+            let _ = self.tx.send(BusMessage::Gap(seq));
+            return cursor;
+        };
+
         while state.ring.len() >= self.max_events
             || state.ring_bytes.saturating_add(entry_bytes) > self.max_bytes
         {
@@ -998,10 +1062,7 @@ impl EventBus {
             }
         }
 
-        let seq = state.next_seq;
-        state.next_seq = seq.saturating_add(1);
         let event_id = format_event_id(&self.boot_epoch, seq);
-        let cursor = format_cursor(&self.boot_epoch, seq);
 
         let record = Arc::new(EventRecord {
             seq,
@@ -1017,7 +1078,7 @@ impl EventBus {
 
         state.ring_bytes = state.ring_bytes.saturating_add(entry_bytes);
         state.ring.push_back(Arc::clone(&record));
-        let _ = self.tx.send(record);
+        let _ = self.tx.send(BusMessage::Event(record));
         cursor
     }
 }
@@ -1244,6 +1305,223 @@ mod tests {
             .expect("evicted poll");
         assert!(evicted_poll.truncated);
         assert_eq!(evicted_poll.events.len(), 3);
+    }
+
+    fn ui_request(message: &str) -> UiRequestEvent {
+        UiRequestEvent {
+            session_id: "pi-1".to_string(),
+            name: None,
+            ui_request_id: "ui-1".to_string(),
+            method: "confirm".to_string(),
+            title: Some("Review".to_string()),
+            message: Some(message.to_string()),
+            options: Vec::new(),
+            expires_at: "2026-01-01T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn oversized_event_preserves_history_and_resets_old_poll_cursor() {
+        let bus = EventBus::with_config("boot".to_string(), 2, 1_024, 4);
+        bus.publish_ui_request(ui_request("Review the first change."));
+        let before_gap = bus.publish_ui_request(ui_request("Review the next change."));
+        let before_bytes = {
+            let state = lock(&bus.state);
+            assert_eq!(state.ring.len(), 2);
+            state.ring_bytes
+        };
+
+        let gap_cursor = bus.publish_ui_request(ui_request(
+            &"Please review this ordinary request. ".repeat(32),
+        ));
+        {
+            let state = lock(&bus.state);
+            let retained: Vec<u64> = state.ring.iter().map(|record| record.seq).collect();
+            assert_eq!(retained, vec![1, 2]);
+            assert_eq!(state.ring_bytes, before_bytes);
+            assert!(state.ring_bytes <= bus.max_bytes);
+            assert_eq!(state.last_gap_seq, 3);
+            assert_eq!(state.latest_seq(), 3);
+        }
+
+        let reset = bus
+            .poll_events(PollEventsRequest {
+                name: EVENT_UI_REQUEST.to_string(),
+                cursor: Some(before_gap),
+                ..Default::default()
+            })
+            .expect("reset across skipped event");
+        assert!(reset.events.is_empty());
+        assert!(reset.truncated);
+        assert!(!reset.has_more);
+        assert_eq!(reset.cursor, gap_cursor);
+
+        let caught_up = bus
+            .poll_events(PollEventsRequest {
+                name: EVENT_UI_REQUEST.to_string(),
+                cursor: Some(reset.cursor.clone()),
+                ..Default::default()
+            })
+            .expect("poll after reset");
+        assert!(caught_up.events.is_empty());
+        assert!(!caught_up.truncated);
+        assert_eq!(caught_up.cursor, gap_cursor);
+
+        let fresh = bus
+            .poll_events(PollEventsRequest {
+                name: EVENT_UI_REQUEST.to_string(),
+                ..Default::default()
+            })
+            .expect("fresh poll starts after past gaps");
+        assert!(!fresh.truncated);
+        assert_eq!(fresh.cursor, gap_cursor);
+
+        let next_cursor = bus.publish_ui_request(ui_request("Review the final change."));
+        let next = bus
+            .poll_events(PollEventsRequest {
+                name: EVENT_UI_REQUEST.to_string(),
+                cursor: Some(reset.cursor),
+                ..Default::default()
+            })
+            .expect("normal events after reset");
+        assert_eq!(next.events.len(), 1);
+        assert_eq!(next.events[0].data["message"], "Review the final change.");
+        assert!(!next.truncated);
+        assert_eq!(next.cursor, next_cursor);
+    }
+
+    #[test]
+    fn retained_events_obey_count_and_byte_limits() {
+        for (max_events, max_bytes, expected_len) in [(2, 4_096, 2), (64, 512, 1)] {
+            let bus = EventBus::with_config("boot".to_string(), max_events, max_bytes, 4);
+            for _ in 0..8 {
+                bus.publish_ui_request(ui_request("Confirm the next change."));
+                let state = lock(&bus.state);
+                assert!(state.ring.len() <= max_events);
+                assert!(state.ring_bytes <= max_bytes);
+                assert_eq!(
+                    state.ring_bytes,
+                    state.ring.iter().map(|record| record.bytes).sum::<usize>()
+                );
+                assert_eq!(state.last_gap_seq, 0);
+            }
+            assert_eq!(lock(&bus.state).ring.len(), expected_len);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_event_notifies_live_stream_and_resets_reconnected_stream() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let bus = Arc::new(EventBus::with_config("boot".to_string(), 4, 1_024, 4));
+        let mut stream = bus
+            .subscribe_stream(StreamEventsRequest {
+                name: EVENT_UI_REQUEST.to_string(),
+                ..Default::default()
+            })
+            .expect("live stream");
+        assert!(!stream.initial_active().truncated);
+        let first_cursor = bus.publish_ui_request(ui_request("Review the first change."));
+        let Some(StreamItem::Event(first)) = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("first event arrives")
+        else {
+            panic!("expected first UI event");
+        };
+        assert_eq!(first.cursor, first_cursor);
+
+        let gap_cursor = bus.publish_ui_request(ui_request(
+            &"Please review this ordinary request. ".repeat(32),
+        ));
+        let next_cursor = bus.publish_ui_request(ui_request("Review the next change."));
+        let Some(StreamItem::Active(gap)) = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("gap wakes live stream")
+        else {
+            panic!("expected explicit gap notice");
+        };
+        assert!(gap.truncated);
+        assert_eq!(gap.cursor, gap_cursor);
+        let Some(StreamItem::Event(next)) = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("event after gap arrives")
+        else {
+            panic!("expected subsequent UI event");
+        };
+        assert_eq!(next.cursor, next_cursor);
+        assert_eq!(next.data["message"], "Review the next change.");
+
+        let mut reconnected = bus
+            .subscribe_stream(StreamEventsRequest {
+                name: EVENT_UI_REQUEST.to_string(),
+                cursor: Some(first_cursor),
+                ..Default::default()
+            })
+            .expect("reconnect with a cursor preceding the gap");
+        let active = reconnected.initial_active();
+        assert!(active.truncated);
+        assert_eq!(active.cursor, next_cursor);
+        assert!(reconnected.backlog.is_empty());
+
+        let final_cursor = bus.publish_ui_request(ui_request("Review the final change."));
+        let Some(StreamItem::Event(final_event)) =
+            timeout(Duration::from_secs(1), reconnected.next())
+                .await
+                .expect("reconnected stream continues")
+        else {
+            panic!("expected UI event after reconnect reset");
+        };
+        assert_eq!(final_event.cursor, final_cursor);
+    }
+
+    #[tokio::test]
+    async fn overwritten_gap_notice_still_resets_live_stream() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let mut bus = EventBus::with_config("boot".to_string(), 4, 512, 4);
+        let (tx, _) = broadcast::channel(2);
+        bus.tx = tx;
+        let bus = Arc::new(bus);
+        let mut stream = bus
+            .subscribe_stream(StreamEventsRequest {
+                name: EVENT_UI_REQUEST.to_string(),
+                ..Default::default()
+            })
+            .expect("live stream");
+
+        // Three ordinary UI messages exceed this deliberately small event budget. The first
+        // Gap control item is overwritten in the two-item broadcast queue before it is read.
+        let mut latest_cursor = String::new();
+        for _ in 0..3 {
+            latest_cursor = bus.publish_ui_request(ui_request(
+                &"Please review this ordinary request. ".repeat(12),
+            ));
+        }
+        {
+            let state = lock(&bus.state);
+            assert!(state.ring.is_empty());
+            assert_eq!(state.ring_bytes, 0);
+            assert_eq!(state.last_gap_seq, 3);
+        }
+        let Some(StreamItem::Active(reset)) = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("broadcast lag wakes stream")
+        else {
+            panic!("expected reset after overwritten gap notice");
+        };
+        assert!(reset.truncated);
+        assert_eq!(reset.cursor, latest_cursor);
+
+        let next_cursor = bus.publish_ui_request(ui_request("Review the next change."));
+        let Some(StreamItem::Event(next)) = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("normal event after lag reset")
+        else {
+            panic!("expected UI event after lag reset");
+        };
+        assert_eq!(next.cursor, next_cursor);
     }
 
     #[test]

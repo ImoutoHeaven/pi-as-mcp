@@ -38,7 +38,7 @@ pub struct CaptureOutput {
 pub struct ManagedProcess {
     child: Child,
     #[cfg(windows)]
-    job: Option<OwnedHandle>,
+    job: OwnedHandle,
     #[cfg(unix)]
     pgid: Option<libc::pid_t>,
     #[cfg(target_os = "linux")]
@@ -52,8 +52,9 @@ impl ManagedProcess {
 
         #[cfg(windows)]
         {
-            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            // The first thread cannot execute a launcher until Job ownership is established.
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         }
 
         #[cfg(unix)]
@@ -68,22 +69,24 @@ impl ManagedProcess {
         #[cfg(windows)]
         {
             let mut child = child;
-            let job = match child.raw_handle() {
-                Some(raw) => match attach_kill_on_close_job(raw) {
-                    Ok(job) => Some(job),
-                    Err(source) => {
-                        // If the child already exited before Job assignment, no tree remains.
-                        if child.try_wait().ok().flatten().is_some() {
-                            None
-                        } else {
-                            let _ = child.start_kill();
-                            return Err(RuntimeError::ProcessTreeSetupFailed { source });
-                        }
-                    }
-                },
-                None => None,
-            };
-            Ok(Self { child, job })
+            let setup = (|| {
+                let raw = child.raw_handle().ok_or_else(|| {
+                    std::io::Error::other("suspended child has no process handle")
+                })?;
+                let job = attach_kill_on_close_job(raw)?;
+                let pid = child
+                    .id()
+                    .ok_or_else(|| std::io::Error::other("suspended child has no process ID"))?;
+                resume_suspended_process(pid)?;
+                Ok(job)
+            })();
+            match setup {
+                Ok(job) => Ok(Self { child, job }),
+                Err(source) => {
+                    terminate_suspended_child(&mut child);
+                    Err(RuntimeError::ProcessTreeSetupFailed { source })
+                }
+            }
         }
 
         #[cfg(unix)]
@@ -168,18 +171,14 @@ impl ManagedProcess {
 
         // Always terminate the Job Object even if the root child already exited, because
         // grandchildren (e.g. `pi-launcher.js`'s `node` child) may still be alive in the Job.
-        if let Some(job) = &self.job {
-            // SAFETY: `job` is a valid Job Object handle owned by `self`.
-            let ok = unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
-            if ok == 0 {
-                let err = std::io::Error::last_os_error();
-                if let Ok(Some(status)) = self.child.try_wait() {
-                    return Ok(Some(status));
-                }
-                return Err(RuntimeError::ProcessKillFailed { source: err });
+        // SAFETY: `job` is a valid Job Object handle owned by `self`.
+        let ok = unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Ok(Some(status));
             }
-        } else if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.start_kill();
+            return Err(RuntimeError::ProcessKillFailed { source: err });
         }
 
         if let Ok(Some(status)) = self.child.try_wait() {
@@ -264,7 +263,7 @@ impl ManagedProcess {
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
-        // On Windows, dropping `self.job: Option<OwnedHandle>` invokes `CloseHandle`, which
+        // On Windows, dropping `self.job: OwnedHandle` invokes `CloseHandle`, which
         // automatically terminates all remaining processes due to `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
         // On Linux, `self.pidfd: Option<OwnedFd>` is closed automatically after `drop` returns.
         #[cfg(unix)]
@@ -368,6 +367,71 @@ fn attach_kill_on_close_job(process: RawHandle) -> std::io::Result<OwnedHandle> 
     Ok(job)
 }
 
+// Stable Rust/Tokio exposes the process handle but not the initial thread handle.
+// A CREATE_SUSPENDED process has not run user code and has only its initial thread,
+// so locate that thread through ToolHelp after assigning the process to its Job.
+#[cfg(windows)]
+fn resume_suspended_process(pid: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: a read-only thread snapshot needs no caller-owned memory.
+    let raw_snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if raw_snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the snapshot is a newly created, exclusively owned handle.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw_snapshot) };
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: entry is initialized with the size expected by the ToolHelp API.
+    if unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    loop {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: the ID belongs to our suspended child in this snapshot.
+            let raw_thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if raw_thread.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: OpenThread returns a new, exclusively owned handle.
+            let thread = unsafe { OwnedHandle::from_raw_handle(raw_thread) };
+            // SAFETY: Job assignment succeeded before resuming the child's initial thread.
+            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                return Err(std::io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        // SAFETY: entry and the snapshot remain valid throughout enumeration.
+        if unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "initial thread of suspended child was not found",
+            ));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn terminate_suspended_child(child: &mut Child) {
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let _ = child.start_kill();
+    if let Some(raw) = child.raw_handle() {
+        // SAFETY: raw is still owned by child. This exceptional setup-failure path
+        // waits only for the just-terminated process, before releasing its handle.
+        let _ = unsafe { WaitForSingleObject(raw, 5_000) };
+    }
+    let _ = child.try_wait();
+}
+
 /// Spawn a `pi` process with piped stdin/stdout/stderr, propagating `PI_CODING_AGENT_DIR`
 /// and `--agent-dir <agent_dir>` (unless `args` already specifies `--agent-dir`).
 pub fn spawn_pi_piped(
@@ -390,9 +454,14 @@ pub fn spawn_pi_piped_with_agent_dir_flag(
     extra_env: &BTreeMap<String, String>,
     include_agent_dir_flag: bool,
 ) -> Result<ManagedProcess, RuntimeError> {
-    let (argv, env_map) = pi.prepare_invocation(agent_dir, args, extra_env, include_agent_dir_flag);
-
-    let mut cmd = Command::new(&pi.program);
+    let (argv, env_map) =
+        pi.prepare_invocation(agent_dir, args, extra_env, include_agent_dir_flag)?;
+    let program = if super::has_path_separator(&pi.program) {
+        std::path::absolute(&pi.program)?
+    } else {
+        pi.program.clone()
+    };
+    let mut cmd = Command::new(program);
     cmd.args(&argv)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -440,95 +509,85 @@ pub async fn run_pi_capture_bounded(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<CaptureOutput, RuntimeError> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut proc = spawn_pi_piped(pi, agent_dir, args, cwd, extra_env)?;
     // Close stdin immediately so non-interactive commands get EOF instead of blocking.
     drop(proc.take_stdin());
-
     let stdout_pipe = proc.take_stdout();
     let stderr_pipe = proc.take_stderr();
+    let mut stdout = CapturedStream::default();
+    let mut stderr = CapturedStream::default();
 
-    let stdout_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(pipe) => read_bounded(pipe, max_bytes).await,
-            None => (Vec::new(), false),
-        }
-    });
-    let stderr_task = tokio::spawn(async move {
-        match stderr_pipe {
-            Some(pipe) => read_bounded(pipe, max_bytes).await,
-            None => (Vec::new(), false),
-        }
-    });
+    // Keep the readers inside this future: cancellation closes the pipes rather than
+    // detaching tasks, and a single deadline also covers EOF after the root exits.
+    let result = tokio::time::timeout_at(deadline, async {
+        let wait = async {
+            let status = proc.wait().await?;
+            // A launcher can exit while descendants still hold its output pipes open.
+            proc.kill_tree(Duration::ZERO).await?;
+            Ok::<_, RuntimeError>(status)
+        };
+        let (status, (), ()) = tokio::try_join!(
+            wait,
+            read_bounded(stdout_pipe, max_bytes, &mut stdout),
+            read_bounded(stderr_pipe, max_bytes, &mut stderr),
+        )?;
+        Ok::<_, RuntimeError>(status)
+    })
+    .await;
 
-    match tokio::time::timeout(timeout, proc.wait()).await {
-        Ok(Ok(status)) => {
-            let (stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
-            let (stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
-            Ok(CaptureOutput {
-                status,
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
-            })
-        }
-        Ok(Err(source)) => {
-            let _ = proc.kill_tree(Duration::from_secs(1)).await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
-            Err(RuntimeError::Io(source))
+    match result {
+        Ok(Ok(status)) => Ok(CaptureOutput {
+            status,
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+            stdout_truncated: stdout.truncated,
+            stderr_truncated: stderr.truncated,
+        }),
+        Ok(Err(err)) => {
+            let _ = proc.kill_tree(Duration::ZERO).await;
+            Err(err)
         }
         Err(_) => {
-            let _ = proc.kill_tree(Duration::from_secs(2)).await;
-            let (stdout, stdout_truncated) =
-                tokio::time::timeout(Duration::from_secs(2), stdout_task)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
-            let (stderr, stderr_truncated) =
-                tokio::time::timeout(Duration::from_secs(2), stderr_task)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
+            let _ = proc.kill_tree(Duration::ZERO).await;
             Err(RuntimeError::Timeout {
                 timeout,
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
+                stdout: stdout.bytes,
+                stderr: stderr.bytes,
+                stdout_truncated: stdout.truncated,
+                stderr_truncated: stderr.truncated,
             })
         }
     }
 }
 
-/// Read up to `max_bytes` from `reader`, draining any excess bytes so the child never blocks
-/// on a full pipe buffer.
-async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut truncated = false;
+#[derive(Default)]
+struct CapturedStream {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+/// Read up to max_bytes, draining excess output so the child cannot block on a full pipe.
+/// The caller owns the capture buffer, preserving partial output when the deadline expires.
+async fn read_bounded<R: AsyncRead + Unpin>(
+    reader: Option<R>,
+    max_bytes: usize,
+    out: &mut CapturedStream,
+) -> Result<(), RuntimeError> {
+    let Some(mut reader) = reader else {
+        return Ok(());
+    };
     let mut buf = [0u8; 8192];
-
     loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if out.len() < max_bytes {
-                    let remaining = max_bytes - out.len();
-                    let take = n.min(remaining);
-                    out.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
+        let read = reader.read(&mut buf).await?;
+        if read == 0 {
+            return Ok(());
         }
+        let remaining = max_bytes.saturating_sub(out.bytes.len());
+        let take = read.min(remaining);
+        out.bytes.extend_from_slice(&buf[..take]);
+        out.truncated |= take < read;
     }
-
-    (out, truncated)
 }
 
 #[cfg(test)]
@@ -648,6 +707,206 @@ mod tests {
             matches!(err, RuntimeError::Timeout { .. }),
             "expected Timeout error, got {err:?}"
         );
+    }
+
+    fn python_command(source: &str) -> PiCommand {
+        let program = PathBuf::from(if cfg!(windows) { "python" } else { "python3" });
+        PiCommand {
+            display_path: program.clone(),
+            program,
+            prefix_args: vec![OsString::from("-c"), OsString::from(source)],
+            extra_env: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_finishes_when_root_exits_with_descendant_holding_output_pipes() {
+        let command = python_command(
+            "import subprocess,sys,os\nchild=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\nprint(child.pid,flush=True)\nos._exit(0)",
+        );
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_pi_capture(
+                &command,
+                Path::new("."),
+                &[],
+                None,
+                &BTreeMap::new(),
+                Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("capture must include pipe EOF in its deadline")
+        .expect("capture after root exit");
+        assert!(output.status.success());
+        let pid: u32 = String::from_utf8(output.stdout)
+            .expect("stdout")
+            .trim()
+            .parse()
+            .expect("descendant PID");
+        #[cfg(windows)]
+        assert_windows_process_exited(pid);
+        #[cfg(unix)]
+        {
+            let pid = libc::pid_t::try_from(pid).expect("valid descendant PID");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    // SAFETY: signal zero only checks the fixture descendant's lifecycle.
+                    if unsafe { libc::kill(pid, 0) } != 0 {
+                        assert_eq!(
+                            std::io::Error::last_os_error().raw_os_error(),
+                            Some(libc::ESRCH)
+                        );
+                        return;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .ok()
+                        .and_then(|stat| {
+                            stat.split_once(") ")
+                                .map(|(_, fields)| fields.starts_with('Z'))
+                        })
+                        .unwrap_or(false)
+                    {
+                        // The child has terminated and is waiting for its new parent's reap.
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("descendant must terminate with its launcher");
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_timeout_preserves_partial_output() {
+        let command = python_command(
+            "import sys,time\nprint('ready',flush=True)\nprint('diagnostic',file=sys.stderr,flush=True)\ntime.sleep(60)",
+        );
+        let err = run_pi_capture(
+            &command,
+            Path::new("."),
+            &[],
+            None,
+            &BTreeMap::new(),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("sleeper should time out");
+        let RuntimeError::Timeout { stdout, stderr, .. } = err else {
+            panic!("unexpected error: {err:?}");
+        };
+        assert!(String::from_utf8(stdout).expect("stdout").contains("ready"));
+        assert!(
+            String::from_utf8(stderr)
+                .expect("stderr")
+                .contains("diagnostic")
+        );
+    }
+
+    #[tokio::test]
+    async fn relative_agent_argument_and_environment_agree_in_another_cwd() {
+        let command = python_command(
+            "import json,os,sys\nprint(json.dumps({'args':sys.argv[1:],'agent':os.environ['PI_CODING_AGENT_DIR'],'sessions':os.environ['PI_CODING_AGENT_SESSION_DIR']}))",
+        );
+        let expected = std::path::absolute("./relative-capture-agent").expect("absolute path");
+        let session_dir =
+            std::path::absolute("./relative-session-files").expect("absolute sessions");
+        let environment = BTreeMap::from([(
+            "PI_CODING_AGENT_SESSION_DIR".to_string(),
+            "./relative-session-files".to_string(),
+        )]);
+        for args in [
+            vec![
+                "--agent-dir".to_string(),
+                "./relative-capture-agent".to_string(),
+            ],
+            vec!["--agent-dir=./relative-capture-agent".to_string()],
+        ] {
+            let output = run_pi_capture(
+                &command,
+                Path::new("./default-agent"),
+                &args,
+                Some(&std::env::temp_dir()),
+                &environment,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("capture in another cwd");
+            assert!(output.status.success());
+            let data: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+            assert_eq!(data["agent"], expected.to_string_lossy().as_ref());
+            assert_eq!(data["sessions"], session_dir.to_string_lossy().as_ref());
+            let argv = data["args"].as_array().expect("argv");
+            if args.len() == 1 {
+                assert_eq!(argv[0], format!("--agent-dir={}", expected.display()));
+            } else {
+                assert_eq!(argv[1], expected.to_string_lossy().as_ref());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn assert_windows_process_exited(pid: u32) {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        // SAFETY: requesting only synchronization rights for the fixture's descendant.
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if raw.is_null() {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(ERROR_INVALID_PARAMETER as i32)
+            );
+            return;
+        }
+        // SAFETY: OpenProcess returned a newly owned process handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: process owns a live handle for the wait.
+        assert_eq!(
+            unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) },
+            WAIT_OBJECT_0
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn job_owns_launcher_descendants_and_setup_failure_reaps_suspended_root() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+        let source = "import subprocess,sys,time\nchild=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\nprint(child.pid,flush=True)\ntime.sleep(60)";
+        let mut command = Command::new("python");
+        command
+            .args(["-c", source])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut process =
+            ManagedProcess::spawn(&mut command).expect("spawn launcher suspended then resume");
+        let mut lines = BufReader::new(process.take_stdout().expect("stdout")).lines();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("launcher resumed")
+            .expect("read PID")
+            .expect("PID line");
+        let descendant: u32 = line.trim().parse().expect("PID");
+        process
+            .kill_tree(Duration::ZERO)
+            .await
+            .expect("kill owned Job");
+        assert_windows_process_exited(descendant);
+
+        let mut command = sleeper_command();
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let mut child = command.spawn().expect("spawn suspended fixture");
+        let pid = child.id().expect("child PID");
+        terminate_suspended_child(&mut child);
+        assert!(child.try_wait().expect("reaped setup failure").is_some());
+        assert_windows_process_exited(pid);
     }
 
     #[tokio::test]

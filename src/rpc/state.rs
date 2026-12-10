@@ -41,6 +41,14 @@ pub enum SettleProbeOutcome {
     Failed,
 }
 
+/// Work whose response completes its pending command admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandCompletion {
+    Prompt { command: String },
+    Compact,
+    Bash,
+}
+
 /// Pure, synchronously testable RPC session state machine.
 #[derive(Debug)]
 pub struct RpcState {
@@ -48,6 +56,8 @@ pub struct RpcState {
     pub compacting: bool,
     pub gate: bool,
     pub active_bash_ids: BTreeSet<String>,
+    pending_prompt_commands: BTreeMap<String, String>,
+    pending_compact_ids: BTreeSet<String>,
     pub probe_in_flight: Option<String>,
     pub needs_settle_probe: bool,
     pub last_stop: Option<String>,
@@ -69,6 +79,8 @@ impl RpcState {
             compacting: initial_state.is_compacting,
             gate: false,
             active_bash_ids: BTreeSet::new(),
+            pending_prompt_commands: BTreeMap::new(),
+            pending_compact_ids: BTreeSet::new(),
             probe_in_flight: None,
             needs_settle_probe: initial_state.is_streaming || initial_state.is_compacting,
             last_stop: None,
@@ -94,6 +106,8 @@ impl RpcState {
             || (!self.busy
                 && !self.compacting
                 && !self.gate
+                && self.pending_prompt_commands.is_empty()
+                && self.pending_compact_ids.is_empty()
                 && !self.bash_active()
                 && !self.needs_settle_probe)
     }
@@ -105,6 +119,8 @@ impl RpcState {
             && !self.busy
             && !self.compacting
             && !self.gate
+            && self.pending_prompt_commands.is_empty()
+            && self.pending_compact_ids.is_empty()
             && self.probe_in_flight.is_none()
     }
 
@@ -138,6 +154,36 @@ impl RpcState {
                 // Immediate completion; do not set `gate` or wait for `agent_settled`.
             }
             PromptDisposition::Unknown(_) => {}
+        }
+    }
+
+    /// Register work before its command is enqueued, so callers can safely poll immediately.
+    pub fn on_command_queued(&mut self, id: String, command: &str) {
+        match command {
+            "prompt" | "steer" | "follow_up" => {
+                self.pending_prompt_commands.insert(id, command.to_string());
+                self.probe_in_flight = None;
+            }
+            "compact" => {
+                self.pending_compact_ids.insert(id);
+                self.probe_in_flight = None;
+            }
+            "bash" => self.on_bash_started(id),
+            _ => {}
+        }
+    }
+
+    /// Clear command admission on its actual response, failed enqueue, or process exit.
+    /// Dropping a response waiter does not call this: Pi may still be running the command.
+    pub fn on_command_finished(&mut self, id: &str) -> Option<CommandCompletion> {
+        if let Some(command) = self.pending_prompt_commands.remove(id) {
+            Some(CommandCompletion::Prompt { command })
+        } else if self.pending_compact_ids.remove(id) {
+            Some(CommandCompletion::Compact)
+        } else if self.on_bash_finished(id) {
+            Some(CommandCompletion::Bash)
+        } else {
+            None
         }
     }
 
@@ -248,6 +294,8 @@ impl RpcState {
             && !self.busy
             && !self.compacting
             && !self.gate
+            && self.pending_prompt_commands.is_empty()
+            && self.pending_compact_ids.is_empty()
             && !state.is_streaming
             && !state.is_compacting
             && state.pending_message_count == 0
@@ -413,6 +461,8 @@ impl RpcState {
         self.compacting = false;
         self.gate = false;
         self.active_bash_ids.clear();
+        self.pending_prompt_commands.clear();
+        self.pending_compact_ids.clear();
         self.probe_in_flight = None;
         self.needs_settle_probe = false;
         self.prune_pending_ui()
@@ -422,8 +472,8 @@ impl RpcState {
     pub fn snapshot(&self) -> RpcSnapshot {
         RpcSnapshot {
             busy: self.busy,
-            compacting: self.compacting,
-            gate: self.gate,
+            compacting: self.compacting || !self.pending_compact_ids.is_empty(),
+            gate: self.gate || !self.pending_prompt_commands.is_empty(),
             bash_active: self.bash_active(),
             probe_in_flight: self.probe_in_flight.is_some(),
             needs_settle_probe: self.needs_settle_probe,

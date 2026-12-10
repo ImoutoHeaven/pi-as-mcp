@@ -24,7 +24,7 @@ const DYNAMIC_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Errors returned by [`Discovery`] inspection and bundled documentation reads.
 #[derive(Debug)]
 pub enum DocsError {
-    /// Requested bundled documentation file does not exist (maps to JSON-RPC `-32002`).
+    /// Requested bundled doc does not exist (`-32002` for legacy, `-32602` for modern MCP peers).
     NotFound(String),
     /// Requested documentation name is invalid or escapes the confined `docs/` directory.
     InvalidDocName { name: String, reason: String },
@@ -123,6 +123,7 @@ enum TimedBucket {
 
 #[derive(Debug, Default)]
 struct CacheState {
+    generation: u64,
     /// Keyed by `(resolved_pi_path, agent_dir)` with short 5s TTL so external upgrades are noticed.
     version: HashMap<(PathBuf, PathBuf), TimedEntry>,
     /// Keyed by `(resolved_pi_path, pi_version)`.
@@ -133,14 +134,15 @@ struct CacheState {
     extensions: HashMap<(PathBuf, PathBuf), TimedEntry>,
     /// Keyed by `(resolved_pi_path, agent_dir)` with 60s TTL.
     mcp_list: HashMap<(PathBuf, PathBuf), TimedEntry>,
-    /// Keyed by `(resolved_pi_path, pi_version_string)` per §3.5.
+    /// Keyed by `(canonical_docs_root, package_version)`.
     doc_index: HashMap<(PathBuf, String), Vec<String>>,
-    /// Keyed by `(resolved_pi_path, pi_version_string, doc_name)` per §3.5.
+    /// Keyed by `(canonical_docs_root, package_version, doc_name)`.
     doc_files: HashMap<(PathBuf, String, String), String>,
 }
 
 impl CacheState {
     fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.version.clear();
         self.help.clear();
         self.models.clear();
@@ -224,6 +226,7 @@ impl Discovery {
         F: FnOnce(&CaptureOutput) -> Result<String, DocsError>,
     {
         let dir = self.effective_agent_dir(agent_dir);
+        let generation = self.inner.cache.read().ok().map(|guard| guard.generation);
         let pi = resolve_pi_command(dir)?;
         let key = (pi.display_path.clone(), dir.to_path_buf());
 
@@ -238,7 +241,9 @@ impl Discovery {
         let output = run_pi_capture(&pi, dir, &owned_args, None, &BTreeMap::new(), timeout).await?;
         let text = format_output(&output)?;
 
-        if let Ok(mut guard) = self.inner.cache.write() {
+        if let Ok(mut guard) = self.inner.cache.write()
+            && Some(guard.generation) == generation
+        {
             guard.timed_map_mut(bucket).insert(
                 key,
                 TimedEntry {
@@ -250,29 +255,11 @@ impl Discovery {
         Ok(text)
     }
 
-    fn doc_cache_scope(&self, dir: &Path, canon_root: &Path) -> (PathBuf, String) {
-        let resolved_pi_path = resolve_pi_command(dir)
-            .ok()
-            .map_or_else(|| canon_root.to_path_buf(), |pi| pi.display_path);
-
-        let cached_version = self.inner.cache.read().ok().and_then(|guard| {
-            guard
-                .version
-                .get(&(resolved_pi_path.clone(), dir.to_path_buf()))
-                .filter(|entry| entry.is_fresh(VERSION_CACHE_TTL))
-                .map(|entry| entry.value.clone())
-        });
-
-        let version_string = cached_version
-            .or_else(|| {
-                fs::read_to_string(dir.join("install").join("current-version"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| canon_root.to_string_lossy().into_owned());
-
-        (resolved_pi_path, version_string)
+    fn doc_cache_scope(canon_root: &Path) -> Option<(PathBuf, String)> {
+        let package_json = fs::read_to_string(canon_root.parent()?.join("package.json")).ok()?;
+        let package: serde_json::Value = serde_json::from_str(&package_json).ok()?;
+        let version = package.get("version")?.as_str()?.trim();
+        (!version.is_empty()).then(|| (canon_root.to_path_buf(), version.to_string()))
     }
 
     /// Run `pi --version` (10s timeout), cached with a short 5s TTL.
@@ -304,6 +291,7 @@ impl Discovery {
     /// Run `pi --help` (10s timeout) with an optional `agentDir` override.
     pub async fn help_with_agent_dir(&self, agent_dir: Option<&Path>) -> Result<String, DocsError> {
         let dir = self.effective_agent_dir(agent_dir);
+        let generation = self.inner.cache.read().ok().map(|guard| guard.generation);
         let pi = resolve_pi_command(dir)?;
         let version = self.version_with_agent_dir(Some(dir)).await?;
         let key = (pi.display_path.clone(), version);
@@ -318,7 +306,9 @@ impl Discovery {
         let output = run_pi_capture(&pi, dir, &args, None, &BTreeMap::new(), HELP_TIMEOUT).await?;
         let text = require_success("pi --help", &output)?;
 
-        if let Ok(mut guard) = self.inner.cache.write() {
+        if let Ok(mut guard) = self.inner.cache.write()
+            && Some(guard.generation) == generation
+        {
             guard.help.insert(key, text.clone());
         }
         Ok(text)
@@ -402,11 +392,13 @@ impl Discovery {
         agent_dir: Option<&Path>,
     ) -> Result<Vec<String>, DocsError> {
         let dir = self.effective_agent_dir(agent_dir);
+        let generation = self.inner.cache.read().ok().map(|guard| guard.generation);
         let canon_root = resolve_canonical_docs_dir(dir)?;
-        let cache_key = self.doc_cache_scope(dir, &canon_root);
+        let cache_key = Self::doc_cache_scope(&canon_root);
 
-        if let Ok(guard) = self.inner.cache.read()
-            && let Some(cached) = guard.doc_index.get(&cache_key)
+        if let Some(key) = &cache_key
+            && let Ok(guard) = self.inner.cache.read()
+            && let Some(cached) = guard.doc_index.get(key)
         {
             return Ok(cached.clone());
         }
@@ -434,8 +426,11 @@ impl Discovery {
         }
         names.sort();
 
-        if let Ok(mut guard) = self.inner.cache.write() {
-            guard.doc_index.insert(cache_key, names.clone());
+        if let Some(key) = cache_key
+            && let Ok(mut guard) = self.inner.cache.write()
+            && Some(guard.generation) == generation
+        {
+            guard.doc_index.insert(key, names.clone());
         }
         Ok(names)
     }
@@ -453,12 +448,14 @@ impl Discovery {
     ) -> Result<String, DocsError> {
         validate_doc_name(name)?;
         let dir = self.effective_agent_dir(agent_dir);
+        let generation = self.inner.cache.read().ok().map(|guard| guard.generation);
         let canon_root = resolve_canonical_docs_dir(dir)?;
-        let (pi_path, pi_version) = self.doc_cache_scope(dir, &canon_root);
-        let key = (pi_path, pi_version, name.to_string());
+        let cache_key = Self::doc_cache_scope(&canon_root)
+            .map(|(root, version)| (root, version, name.to_string()));
 
-        if let Ok(guard) = self.inner.cache.read()
-            && let Some(cached) = guard.doc_files.get(&key)
+        if let Some(key) = &cache_key
+            && let Ok(guard) = self.inner.cache.read()
+            && let Some(cached) = guard.doc_files.get(key)
         {
             return Ok(cached.clone());
         }
@@ -501,7 +498,10 @@ impl Discovery {
         }
 
         let content = fs::read_to_string(&canon_path)?;
-        if let Ok(mut guard) = self.inner.cache.write() {
+        if let Some(key) = cache_key
+            && let Ok(mut guard) = self.inner.cache.write()
+            && Some(guard.generation) == generation
+        {
             guard.doc_files.insert(key, content.clone());
         }
         Ok(content)
@@ -641,6 +641,66 @@ mod tests {
         }
     }
 
+    fn write_package_version(package_dir: &Path, version: &str) {
+        fs::write(
+            package_dir.join("package.json"),
+            serde_json::json!({
+                "name": "@earendil-works/pi-coding-agent",
+                "version": version
+            })
+            .to_string(),
+        )
+        .expect("write package.json");
+    }
+
+    fn with_mock_pi(test_name: &str, check: impl FnOnce(&Path)) {
+        if let Some(root) = env::var_os("PI_MCP_DOCS_TEST_ROOT") {
+            check(Path::new(&root));
+            return;
+        }
+
+        let tmp = TempDir::new("mock-pi");
+        let package = tmp.path().join("package");
+        fs::create_dir_all(package.join("bin")).expect("create bin");
+        fs::create_dir_all(package.join("docs")).expect("create docs");
+        write_package_version(&package, "1.8.0");
+        let launcher = package.join("bin").join("pi-launcher.js");
+        fs::write(
+            &launcher,
+            r#"
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+    console.log("1.8.0");
+    process.exit(0);
+}
+const dir = args[args.indexOf("--agent-dir") + 1];
+const value = fs.readFileSync(path.join(dir, "value"), "utf8");
+fs.writeFileSync(path.join(dir, "ready"), "");
+function finish() {
+    if (fs.existsSync(path.join(dir, "release"))) console.log(value);
+    else setTimeout(finish, 10);
+}
+finish();
+"#,
+        )
+        .expect("write launcher");
+
+        let output = std::process::Command::new(env::current_exe().expect("test binary"))
+            .args(["--exact", test_name, "--nocapture"])
+            .env("PI_MCP_DOCS_TEST_ROOT", tmp.path())
+            .env("PI_MCP_BIN", launcher)
+            .output()
+            .expect("run isolated docs test");
+        assert!(
+            output.status.success(),
+            "isolated docs test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn setup_managed_docs(tmp: &TempDir) -> (PathBuf, PathBuf) {
         let agent_dir = tmp.path().join("agent");
         let install_dir = agent_dir.join("install");
@@ -652,6 +712,7 @@ mod tests {
             .join("pi-coding-agent")
             .join("docs");
         fs::create_dir_all(&docs_dir).expect("create managed docs dir");
+        write_package_version(docs_dir.parent().unwrap(), "1.8.0");
         fs::write(install_dir.join("current-version"), "1.8.0\n").expect("write current-version");
         (agent_dir, docs_dir)
     }
@@ -846,6 +907,7 @@ mod tests {
             .join("pi-coding-agent")
             .join("docs");
         fs::create_dir_all(&docs_190).expect("create 1.9.0 docs dir");
+        write_package_version(docs_190.parent().unwrap(), "1.9.0");
         fs::write(docs_190.join("cli.md"), "cli 1.9.0").expect("write 1.9.0 cli");
         fs::write(docs_190.join("new-feature.md"), "# New\n").expect("write 1.9.0 new-feature");
 
@@ -867,6 +929,113 @@ mod tests {
         assert_eq!(
             discovery.list_docs().expect("list 1.9.0"),
             vec!["cli.md", "new-feature.md"]
+        );
+    }
+
+    #[test]
+    fn docs_cache_tracks_in_place_package_upgrade_without_managed_install() {
+        with_mock_pi(
+            "docs::tests::docs_cache_tracks_in_place_package_upgrade_without_managed_install",
+            |root| {
+                let package = root.join("package");
+                let docs = package.join("docs");
+                let discovery = Discovery::new(root.join("agent"));
+                fs::write(docs.join("cli.md"), "cli 1.8.0").expect("write old doc");
+                assert_eq!(discovery.read_doc("cli.md").unwrap(), "cli 1.8.0");
+                assert_eq!(discovery.list_docs().unwrap(), vec!["cli.md"]);
+
+                write_package_version(&package, "1.9.0");
+                fs::write(docs.join("cli.md"), "cli 1.9.0").expect("replace doc");
+                fs::write(docs.join("new.md"), "new").expect("add doc");
+                assert_eq!(discovery.read_doc("cli.md").unwrap(), "cli 1.9.0");
+                assert_eq!(discovery.list_docs().unwrap(), vec!["cli.md", "new.md"]);
+
+                // Keep package discovery valid while making its version unavailable.
+                fs::write(
+                    package.join("package.json"),
+                    r#"{"name":"@earendil-works/pi-coding-agent"}"#,
+                )
+                .expect("write unversioned package");
+                assert_eq!(discovery.read_doc("cli.md").unwrap(), "cli 1.9.0");
+                fs::write(docs.join("cli.md"), "unversioned change").expect("change doc");
+                fs::write(docs.join("extra.md"), "extra").expect("add unversioned doc");
+                assert_eq!(discovery.read_doc("cli.md").unwrap(), "unversioned change");
+                assert_eq!(
+                    discovery.list_docs().unwrap(),
+                    vec!["cli.md", "extra.md", "new.md"]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn docs_cache_isolated_by_package_root_at_the_same_version() {
+        let first = TempDir::new("docs-root-first");
+        let second = TempDir::new("docs-root-second");
+        let (first_agent, first_docs) = setup_managed_docs(&first);
+        let (second_agent, second_docs) = setup_managed_docs(&second);
+        fs::write(first_docs.join("cli.md"), "first package").unwrap();
+        fs::write(second_docs.join("cli.md"), "second package").unwrap();
+        fs::write(second_docs.join("extra.md"), "extra").unwrap();
+
+        let discovery = Discovery::new(first_agent);
+        assert_eq!(discovery.read_doc("cli.md").unwrap(), "first package");
+        assert_eq!(discovery.list_docs().unwrap(), vec!["cli.md"]);
+        assert_eq!(
+            discovery
+                .read_doc_with_agent_dir(Some(&second_agent), "cli.md")
+                .unwrap(),
+            "second package"
+        );
+        assert_eq!(
+            discovery
+                .list_docs_with_agent_dir(Some(&second_agent))
+                .unwrap(),
+            vec!["cli.md", "extra.md"]
+        );
+    }
+
+    #[test]
+    fn invalidate_prevents_in_flight_cli_results_from_repopulating_cache() {
+        with_mock_pi(
+            "docs::tests::invalidate_prevents_in_flight_cli_results_from_repopulating_cache",
+            |root| {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    for help in [false, true] {
+                        let dir = root.join(if help { "help" } else { "models" });
+                        fs::create_dir_all(&dir).unwrap();
+                        fs::write(dir.join("value"), "old").unwrap();
+                        let discovery = Discovery::new(dir.clone());
+                        let pending_discovery = discovery.clone();
+                        let pending = tokio::spawn(async move {
+                            if help {
+                                pending_discovery.help().await
+                            } else {
+                                pending_discovery.models().await
+                            }
+                        });
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            while !dir.join("ready").exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .expect("mock capture read old configuration");
+
+                        fs::write(dir.join("value"), "new").unwrap();
+                        discovery.invalidate();
+                        fs::write(dir.join("release"), "").unwrap();
+                        assert_eq!(pending.await.unwrap().unwrap().trim(), "old");
+
+                        let current = if help {
+                            discovery.help().await
+                        } else {
+                            discovery.models().await
+                        };
+                        assert_eq!(current.unwrap().trim(), "new");
+                    }
+                });
+            },
         );
     }
 

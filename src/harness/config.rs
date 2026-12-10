@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -17,6 +18,9 @@ pub const DEFAULT_LIST_MAX_ENTRIES: usize = 200;
 pub const MAX_READ_LINES: usize = 2_000;
 /// Maximum UTF-8 bytes returned by a single [`config_read`] call (50 KiB).
 pub const MAX_READ_BYTES: usize = 50 * 1024;
+
+// Serialize this server's read/validate/replace mutations; external editors do not share the lock.
+static CONFIG_MUTATIONS: Mutex<()> = Mutex::new(());
 
 /// Resolved Pi environment paths returned by [`config_info`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +321,9 @@ pub fn config_write(
     expected_sha256: Option<&str>,
     force: bool,
 ) -> Result<ConfigWriteResult, HarnessError> {
+    let _mutation = CONFIG_MUTATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let clean_rel = validate_relative_path(rel_path, false)?;
     let display_rel = display_rel_path(&clean_rel);
 
@@ -392,6 +399,9 @@ pub fn config_edit(
     expected_sha256: Option<&str>,
     force: bool,
 ) -> Result<ConfigWriteResult, HarnessError> {
+    let _mutation = CONFIG_MUTATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     if edits.is_empty() {
         return Err(HarnessError::InvalidInput(
             "edits must contain at least one replacement hunk".to_string(),
@@ -441,20 +451,24 @@ pub fn config_edit(
             errors.push(format!("edit[{idx}]: old_text must not be empty"));
             continue;
         }
-        let found: Vec<(usize, &str)> = original.match_indices(&edit.old_text).collect();
-        match found.as_slice() {
-            [] => errors.push(format!("edit[{idx}]: old_text not found")),
-            [(start, matched)] => matches.push(MatchedHunk {
-                start: *start,
-                end: *start + matched.len(),
-                idx,
-                new_text: &edit.new_text,
-            }),
-            many => errors.push(format!(
-                "edit[{idx}]: old_text matched {} times (must be unique)",
-                many.len()
-            )),
+        let Some(start) = original.find(&edit.old_text) else {
+            errors.push(format!("edit[{idx}]: old_text not found"));
+            continue;
+        };
+        // Advance one character, not the whole match, so overlapping occurrences count.
+        let next_boundary = original.ceil_char_boundary(start + 1);
+        if original[next_boundary..].contains(&edit.old_text) {
+            errors.push(format!(
+                "edit[{idx}]: old_text matched more than once (must be unique)"
+            ));
+            continue;
         }
+        matches.push(MatchedHunk {
+            start,
+            end: start + edit.old_text.len(),
+            idx,
+            new_text: &edit.new_text,
+        });
     }
 
     matches.sort_by_key(|m| (m.start, m.end, m.idx));
@@ -500,6 +514,9 @@ pub fn config_edit(
 
 /// Remove a regular file or empty directory inside `agentDir` (refuses deleting `agentDir` root).
 pub fn config_delete(agent_dir: &Path, rel_path: &str) -> Result<ConfigDeleteResult, HarnessError> {
+    let _mutation = CONFIG_MUTATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let trimmed = rel_path.trim();
     if trimmed.is_empty() || trimmed == "." {
         return Err(HarnessError::InvalidInput(
@@ -1199,6 +1216,90 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_edit_and_write_with_same_digest_have_one_winner() {
+        let tmp = TempDir::new("concurrent-mutations");
+        let agent = tmp.path().join("agent");
+        let initial = config_write(&agent, "notes.txt", "original\n", None, false).expect("init");
+        let barrier = std::sync::Barrier::new(3);
+        let results = thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                barrier.wait();
+                config_write(
+                    &agent,
+                    "notes.txt",
+                    "written\n",
+                    Some(&initial.sha256),
+                    false,
+                )
+            });
+            let editor = scope.spawn(|| {
+                barrier.wait();
+                config_edit(
+                    &agent,
+                    "notes.txt",
+                    &[ConfigEdit {
+                        old_text: "original".to_string(),
+                        new_text: "edited".to_string(),
+                    }],
+                    Some(&initial.sha256),
+                    false,
+                )
+            });
+            barrier.wait();
+            [
+                writer.join().expect("writer"),
+                editor.join().expect("editor"),
+            ]
+        });
+
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(HarnessError::Sha256Mismatch { .. })))
+                .count(),
+            1,
+        );
+        let current = config_read(&agent, "notes.txt", None, None).expect("read winner");
+        let winner = results
+            .into_iter()
+            .find_map(Result::ok)
+            .expect("one winner");
+        assert_eq!(current.sha256, winner.sha256);
+    }
+
+    #[test]
+    fn concurrent_disjoint_edits_preserve_both_changes() {
+        let tmp = TempDir::new("concurrent-edits");
+        let agent = tmp.path().join("agent");
+        config_write(&agent, "notes.txt", "alpha\nbeta\n", None, false).expect("init");
+        let barrier = std::sync::Barrier::new(3);
+        thread::scope(|scope| {
+            for word in ["alpha", "beta"] {
+                let barrier = &barrier;
+                let agent = &agent;
+                scope.spawn(move || {
+                    barrier.wait();
+                    config_edit(
+                        agent,
+                        "notes.txt",
+                        &[ConfigEdit {
+                            old_text: word.to_string(),
+                            new_text: word.to_uppercase(),
+                        }],
+                        None,
+                        false,
+                    )
+                    .expect("concurrent edit");
+                });
+            }
+            barrier.wait();
+        });
+        let current = config_read(&agent, "notes.txt", None, None).expect("read both edits");
+        assert_eq!(current.content, "ALPHA\nBETA\n");
+    }
+
+    #[test]
     fn multi_hunk_atomic_edit_reports_all_mismatches_without_modifying_file() {
         let tmp = TempDir::new("multi-edit");
         let agent = tmp.path().join("agent");
@@ -1263,6 +1364,63 @@ mod tests {
         assert!(matches!(overlap, HarnessError::EditFailed { .. }));
         let after_overlap = config_read(&agent, "notes.txt", None, None).expect("read after");
         assert_eq!(after_overlap.content, original);
+    }
+
+    #[test]
+    fn edit_rejects_overlapping_occurrences_without_partial_writes() {
+        let tmp = TempDir::new("overlapping-occurrences");
+        let agent = tmp.path().join("agent");
+        for (original, old_text) in [
+            ("prefix banana suffix", "ana"),
+            ("prefix 哈哈哈 suffix", "哈哈"),
+        ] {
+            let written = config_write(&agent, "notes.txt", original, None, false).expect("write");
+            let error = config_edit(
+                &agent,
+                "notes.txt",
+                &[
+                    ConfigEdit {
+                        old_text: "prefix".to_string(),
+                        new_text: "changed".to_string(),
+                    },
+                    ConfigEdit {
+                        old_text: old_text.to_string(),
+                        new_text: "replacement".to_string(),
+                    },
+                ],
+                Some(&written.sha256),
+                false,
+            )
+            .expect_err("overlapping candidate positions are ambiguous");
+            let HarnessError::EditFailed { errors, .. } = error else {
+                panic!("expected ambiguous edit error");
+            };
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("edit[1]"));
+            assert!(errors[0].contains("more than once"));
+            let unchanged = config_read(&agent, "notes.txt", None, None).expect("unchanged file");
+            assert_eq!(unchanged.content, original);
+            assert_eq!(unchanged.sha256, written.sha256);
+        }
+
+        config_write(&agent, "notes.txt", "prefix 哈哈末尾", None, false).expect("write unique");
+        config_edit(
+            &agent,
+            "notes.txt",
+            &[ConfigEdit {
+                old_text: "哈哈".to_string(),
+                new_text: "完成".to_string(),
+            }],
+            None,
+            false,
+        )
+        .expect("one multi-byte occurrence remains editable");
+        assert_eq!(
+            config_read(&agent, "notes.txt", None, None)
+                .expect("edited")
+                .content,
+            "prefix 完成末尾"
+        );
     }
 
     #[test]

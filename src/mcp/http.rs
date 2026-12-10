@@ -101,9 +101,10 @@ pub(crate) async fn serve_http(
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
 
+    let pi_sessions = Arc::clone(&base_server.sessions);
     let factory = move || {
         let is_legacy = HTTP_REQ_LEGACY.try_with(|v| *v).unwrap_or(false);
-        Ok(base_server.for_http_request(is_legacy, stateless))
+        Ok(base_server.for_http_request(is_legacy))
     };
 
     let mut config = StreamableHttpServerConfig::default();
@@ -123,7 +124,7 @@ pub(crate) async fn serve_http(
     session_config.completed_cache_ttl = Duration::from_secs(60);
     session_config.init_timeout = Some(Duration::from_secs(60));
 
-    let sessions = BoundedHttpSessions::new(session_config, MAX_HTTP_SESSIONS);
+    let sessions = BoundedHttpSessions::new(session_config, MAX_HTTP_SESSIONS, pi_sessions);
     let inner = StreamableHttpService::new(factory, Arc::new(sessions), config);
     let layer = HttpFrontDoor {
         digests: digests.into(),
@@ -379,16 +380,22 @@ struct BoundedHttpSessions {
     inner: LocalSessionManager,
     admission: Mutex<()>,
     limit: usize,
+    pi_sessions: Arc<crate::session::SessionManager>,
 }
 
 impl BoundedHttpSessions {
-    fn new(session_config: SessionConfig, limit: usize) -> Self {
+    fn new(
+        session_config: SessionConfig,
+        limit: usize,
+        pi_sessions: Arc<crate::session::SessionManager>,
+    ) -> Self {
         let mut inner = LocalSessionManager::default();
         inner.session_config = session_config;
         Self {
             inner,
             admission: Mutex::new(()),
             limit,
+            pi_sessions,
         }
     }
 }
@@ -451,10 +458,10 @@ impl RmcpSessionManager for BoundedHttpSessions {
     }
 
     async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
-        self.inner
-            .close_session(id)
-            .await
-            .map_err(BoundedSessionError::Local)
+        let result = self.inner.close_session(id).await;
+        self.pi_sessions
+            .release_default_reader(&format!("http-s-{id}"));
+        result.map_err(BoundedSessionError::Local)
     }
 
     async fn create_stream(

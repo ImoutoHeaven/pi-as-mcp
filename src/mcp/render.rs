@@ -32,6 +32,9 @@ pub(crate) fn render_start_session(out: &StartSessionOutput) -> String {
     if let Some(file) = &out.session_file {
         let _ = write!(buf, "\nsessionFile={file}");
     }
+    if out.dropped_before_cursor {
+        buf.push_str(" [output incomplete: some events were dropped]");
+    }
     append_pending_ui(&mut buf, &out.pending_ui);
     if let Some(body) = &out.output {
         if !body.is_empty() {
@@ -106,6 +109,9 @@ pub(crate) fn render_close_session(action: &str, out: &CloseSessionOutput) -> St
     if out.discarded_queued > 0 {
         let _ = write!(buf, " discardedQueued={}", out.discarded_queued);
     }
+    if out.dropped_before_cursor {
+        buf.push_str(" [output incomplete: some events were dropped]");
+    }
     if !out.output.is_empty() {
         buf.push_str("\n\n");
         buf.push_str(&out.output);
@@ -133,7 +139,7 @@ pub(crate) fn render_rpc_output(out: &RpcCallOutput) -> String {
         buf.push_str(" [resumed after update]");
     }
     if out.dropped_before_cursor {
-        buf.push_str(" [older log entries evicted]");
+        buf.push_str(" [output incomplete: some events were dropped]");
     }
     if !out.pending_ui.is_empty() {
         let ids: Vec<&str> = out.pending_ui.iter().map(|u| u.id.as_str()).collect();
@@ -258,10 +264,11 @@ pub(crate) fn render_config_info(
 
 /// Render `pi_config(action="list")` output.
 pub(crate) fn render_config_list(res: &ConfigListResult) -> String {
-    if res.entries.is_empty() {
-        return "Empty directory.".to_string();
-    }
-    let mut buf = String::new();
+    let mut buf = if res.entries.is_empty() {
+        "No entries returned.".to_string()
+    } else {
+        String::new()
+    };
     for (idx, entry) in res.entries.iter().enumerate() {
         if idx > 0 {
             buf.push('\n');
