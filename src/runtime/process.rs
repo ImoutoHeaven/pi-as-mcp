@@ -61,12 +61,13 @@ impl ManagedProcess {
             cmd.process_group(0);
         }
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|source| RuntimeError::SpawnFailed { program, source })?;
 
         #[cfg(windows)]
         {
+            let mut child = child;
             let job = match child.raw_handle() {
                 Some(raw) => match attach_kill_on_close_job(raw) {
                     Ok(job) => Some(job),
@@ -290,8 +291,8 @@ impl Drop for ManagedProcess {
 #[cfg(unix)]
 fn process_group_alive(pgid: libc::pid_t) -> bool {
     // SAFETY: signal 0 probes whether any process remains in process group `-pgid`.
-    unsafe { libc::kill(-pgid, 0) == 0 }
-    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let alive = unsafe { libc::kill(-pgid, 0) == 0 };
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(target_os = "linux")]

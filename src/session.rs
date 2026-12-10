@@ -2287,7 +2287,7 @@ function handle(cmd) {
           state.isStreaming = false;
           state.messageCount += 1;
           send({ type: "agent_settled", aborted: false });
-        }, 300);
+        }, 700);
       } else {
         send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" } });
         state.isStreaming = false;
@@ -2592,8 +2592,25 @@ function handle(cmd) {
         assert_eq!(poll1.state, SessionState::Idle);
         assert_eq!(poll1.text, "final answer");
 
-        // Case 2: text_delta ("part1") arrives immediately, "-part2" arrives 300 ms later.
-        let _p2 = mgr
+        // Case 2: text_delta ("part1") arrives immediately, "-part2" arrives 700 ms later.
+        // Attach a dedicated reader cursor ("mcp-poll-c2") positioned at the end of Case 1 so
+        // waiting for "part1" on "mcp-poll" never consumes "part1" from "mcp-poll-c2".
+        let _sync_c2 = mgr
+            .rpc_call(
+                "mcp-poll-c2",
+                &started.session_id,
+                RpcAction::Poll {
+                    wait_ms: Some(0),
+                    from_start: false,
+                    max_bytes: None,
+                    truncate: TruncateMode::HeadTail,
+                    include_thinking: false,
+                },
+            )
+            .await
+            .expect("sync reader cursor");
+
+        let p2 = mgr
             .rpc_call(
                 "mcp-poll",
                 &started.session_id,
@@ -2610,14 +2627,37 @@ function handle(cmd) {
             .await
             .expect("prompt 2");
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Deterministically wait until "part1" has landed in CursorLog before testing wait_ms=100.
+        let mut seen = p2.text;
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !seen.contains("part1") {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "timed out waiting for part1 in CursorLog (seen={seen:?})"
+            );
+            let probe = mgr
+                .rpc_call(
+                    "mcp-poll",
+                    &started.session_id,
+                    RpcAction::Poll {
+                        wait_ms: Some(20),
+                        from_start: false,
+                        max_bytes: None,
+                        truncate: TruncateMode::HeadTail,
+                        include_thinking: false,
+                    },
+                )
+                .await
+                .expect("probe part1");
+            seen.push_str(&probe.text);
+        }
 
         // Poll with short wait_ms=100 must actually wait (~100ms) rather than returning in 0ms,
         // and subsequent poll with wait_ms=5000 must wait until settle and deliver "-part2".
         let t0 = tokio::time::Instant::now();
         let partial = mgr
             .rpc_call(
-                "mcp-poll",
+                "mcp-poll-c2",
                 &started.session_id,
                 RpcAction::Poll {
                     wait_ms: Some(100),
@@ -2639,7 +2679,7 @@ function handle(cmd) {
 
         let final_poll = mgr
             .rpc_call(
-                "mcp-poll",
+                "mcp-poll-c2",
                 &started.session_id,
                 RpcAction::Poll {
                     wait_ms: Some(5_000),
