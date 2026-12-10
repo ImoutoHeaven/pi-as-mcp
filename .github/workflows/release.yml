@@ -51,8 +51,8 @@ jobs:
         include:
           - { platform: linux-amd64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
           - { platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { platform: macos-amd64, runner: macos-15, target: x86_64-apple-darwin }
-          - { platform: macos-arm64, runner: macos-15, target: aarch64-apple-darwin }
+          - { platform: macos-amd64, runner: macos-26, target: x86_64-apple-darwin }
+          - { platform: macos-arm64, runner: macos-26, target: aarch64-apple-darwin }
           - { platform: windows-amd64, runner: windows-latest, target: x86_64-pc-windows-msvc }
           - { platform: windows-arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc }
     defaults:
