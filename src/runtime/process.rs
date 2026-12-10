@@ -8,6 +8,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 
@@ -30,13 +32,17 @@ pub struct CaptureOutput {
 ///   breakaway disabled, so terminating or dropping the handle kills the entire tree
 ///   (including `pi-launcher.js`'s `node` grandchild).
 /// - **Unix**: spawned in its own process group (`process_group(0)`), so `kill_tree` and
-///   `Drop` signal the entire process group (`-pgid`).
+///   `Drop` signal the entire process group (`-pgid`). On Linux, a `pidfd` is also opened
+///   at spawn time (with graceful fallback on `ENOSYS`/`EPERM`) and used alongside `-pgid`
+///   signaling for the group leader.
 pub struct ManagedProcess {
     child: Child,
     #[cfg(windows)]
     job: Option<OwnedHandle>,
     #[cfg(unix)]
     pgid: Option<libc::pid_t>,
+    #[cfg(target_os = "linux")]
+    pidfd: Option<OwnedFd>,
 }
 
 impl ManagedProcess {
@@ -82,7 +88,14 @@ impl ManagedProcess {
         #[cfg(unix)]
         {
             let pgid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
-            Ok(Self { child, pgid })
+            #[cfg(target_os = "linux")]
+            let pidfd = pgid.and_then(open_pidfd);
+            Ok(Self {
+                child,
+                pgid,
+                #[cfg(target_os = "linux")]
+                pidfd,
+            })
         }
     }
 
@@ -133,13 +146,9 @@ impl ManagedProcess {
 
     /// Terminate the entire process tree and reap the root child.
     ///
-    /// On Unix, sends `SIGTERM` to `-pgid`, waits up to `grace`, then escalates to `SIGKILL`.
-    /// On Windows, terminates the owning Job Object immediately via `TerminateJobObject`.
+    /// Always signals the owning process tree (Job Object on Windows, `-pgid` + Linux `pidfd`
+    /// on Unix) even if the root child has already exited, so surviving grandchildren are reaped.
     pub async fn kill_tree(&mut self, grace: Duration) -> Result<Option<ExitStatus>, RuntimeError> {
-        if let Ok(Some(status)) = self.child.try_wait() {
-            return Ok(Some(status));
-        }
-
         #[cfg(windows)]
         {
             let _ = grace;
@@ -156,6 +165,8 @@ impl ManagedProcess {
     async fn kill_tree_windows(&mut self) -> Result<Option<ExitStatus>, RuntimeError> {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
 
+        // Always terminate the Job Object even if the root child already exited, because
+        // grandchildren (e.g. `pi-launcher.js`'s `node` child) may still be alive in the Job.
         if let Some(job) = &self.job {
             // SAFETY: `job` is a valid Job Object handle owned by `self`.
             let ok = unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
@@ -166,8 +177,12 @@ impl ManagedProcess {
                 }
                 return Err(RuntimeError::ProcessKillFailed { source: err });
             }
-        } else {
+        } else if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.start_kill();
+        }
+
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return Ok(Some(status));
         }
 
         match tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
@@ -182,24 +197,60 @@ impl ManagedProcess {
         &mut self,
         grace: Duration,
     ) -> Result<Option<ExitStatus>, RuntimeError> {
+        let root_exited_before_kill = self.child.try_wait().ok().flatten();
+
         if let Some(pgid) = self.pgid
             && pgid > 0
         {
             if !grace.is_zero() {
+                #[cfg(target_os = "linux")]
+                let pidfd_signaled = self
+                    .pidfd
+                    .as_ref()
+                    .is_some_and(|fd| send_signal_pidfd(fd, libc::SIGTERM));
+                #[cfg(not(target_os = "linux"))]
+                let pidfd_signaled = false;
+
                 // SAFETY: sending SIGTERM to the child's dedicated process group `-pgid`.
                 let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
-                if rc == 0
-                    && let Ok(res) = tokio::time::timeout(grace, self.child.wait()).await
-                {
-                    return res
-                        .map(Some)
-                        .map_err(|source| RuntimeError::ProcessKillFailed { source });
+                if rc == 0 || pidfd_signaled {
+                    if root_exited_before_kill.is_some() {
+                        // Root already exited, but grandchildren in `-pgid` may still be alive;
+                        // wait up to `grace` (polling `kill(-pgid, 0)` for ESRCH) before SIGKILL.
+                        let deadline = tokio::time::Instant::now() + grace;
+                        loop {
+                            if !process_group_alive(pgid) {
+                                return Ok(root_exited_before_kill);
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    } else if let Ok(res) = tokio::time::timeout(grace, self.child.wait()).await {
+                        if process_group_alive(pgid) {
+                            // SAFETY: escalating to SIGKILL for surviving grandchildren in `-pgid`.
+                            let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                        }
+                        return res
+                            .map(Some)
+                            .map_err(|source| RuntimeError::ProcessKillFailed { source });
+                    }
                 }
+            }
+
+            #[cfg(target_os = "linux")]
+            if let Some(pidfd) = &self.pidfd {
+                let _ = send_signal_pidfd(pidfd, libc::SIGKILL);
             }
             // SAFETY: escalating to SIGKILL for the child's dedicated process group `-pgid`.
             let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        } else {
+        } else if root_exited_before_kill.is_none() {
             let _ = self.child.start_kill();
+        }
+
+        if let Some(status) = root_exited_before_kill {
+            return Ok(Some(status));
         }
 
         match tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
@@ -214,20 +265,62 @@ impl Drop for ManagedProcess {
     fn drop(&mut self) {
         // On Windows, dropping `self.job: Option<OwnedHandle>` invokes `CloseHandle`, which
         // automatically terminates all remaining processes due to `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+        // On Linux, `self.pidfd: Option<OwnedFd>` is closed automatically after `drop` returns.
         #[cfg(unix)]
         {
-            if self.child.try_wait().ok().flatten().is_none() {
-                if let Some(pgid) = self.pgid
-                    && pgid > 0
-                {
-                    // SAFETY: best-effort SIGKILL to the owned process group on drop.
-                    let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-                } else {
-                    let _ = self.child.start_kill();
-                }
+            #[cfg(target_os = "linux")]
+            if let Some(pidfd) = &self.pidfd {
+                let _ = send_signal_pidfd(pidfd, libc::SIGKILL);
+            }
+
+            if let Some(pgid) = self.pgid
+                && pgid > 0
+            {
+                // Always signal `-pgid` even if the root child already exited, so any
+                // orphaned grandchildren in the process group are terminated.
+                // SAFETY: best-effort SIGKILL to the owned process group on drop.
+                let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            } else if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.start_kill();
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn process_group_alive(pgid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 probes whether any process remains in process group `-pgid`.
+    unsafe { libc::kill(-pgid, 0) == 0 }
+    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: libc::pid_t) -> Option<OwnedFd> {
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY: `SYS_pidfd_open(pid, 0)` creates a close-on-exec pidfd for `pid` or returns `-1`.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly created valid file descriptor owned exclusively here.
+    Some(unsafe { OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
+}
+
+#[cfg(target_os = "linux")]
+fn send_signal_pidfd(pidfd: &OwnedFd, sig: libc::c_int) -> bool {
+    // SAFETY: `SYS_pidfd_send_signal(pidfd, sig, NULL, 0)` signals the referenced process.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0 as libc::c_uint,
+        )
+    };
+    rc == 0
 }
 
 /// Create a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (and breakaway disabled)
@@ -483,6 +576,35 @@ mod tests {
             proc.try_wait().expect("try_wait after kill").is_some(),
             "child must remain exited after kill_tree"
         );
+    }
+
+    #[tokio::test]
+    async fn kill_tree_after_root_exit_still_completes_cleanly() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit", "0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            c
+        } else {
+            let mut c = Command::new("true");
+            c.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            c
+        };
+
+        let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn short-lived");
+        let exited = proc.wait().await.expect("wait root exit");
+        assert!(exited.success());
+
+        // Calling kill_tree after the root exited must still run process-tree teardown cleanly.
+        let status = proc
+            .kill_tree(Duration::from_millis(100))
+            .await
+            .expect("kill_tree after exit");
+        assert!(status.is_some());
     }
 
     #[tokio::test]
