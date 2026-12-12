@@ -1,5 +1,5 @@
 # Multi-stage Docker E2E test image: compiles Linux `pi-mcp` and runs it against
-# real `@earendil-works/pi-coding-agent@1.8.0` backed by a local OpenAI-compatible fake-LLM.
+# real `@earendil-works/pi-coding-agent` backed by a local OpenAI-compatible fake-LLM.
 FROM rust:1-bookworm AS builder
 
 WORKDIR /src
@@ -11,7 +11,8 @@ RUN cargo build --locked --bin pi-mcp
 
 FROM node:24-bookworm-slim
 
-ARG PI_VERSION=1.8.0
+ARG PI_VERSION=1.10.0
+ENV EXPECTED_PI_VERSION=${PI_VERSION}
 
 RUN npm i -g --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_VERSION}" \
     && pi --version

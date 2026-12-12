@@ -1518,15 +1518,11 @@ impl SessionManager {
                     next.dispatch(|client| client.set_thinking_level(level))
                         .await?;
                 }
-                let text = match &thinking_level {
-                    Some(lvl) => format!("model set to {provider}/{model_id} (thinking: {lvl})"),
-                    None => format!("model set to {provider}/{model_id}"),
-                };
                 Ok(build_non_streaming_output(
                     &entry,
                     handle,
                     resumed_after_update,
-                    text,
+                    format!("model set to {provider}/{model_id}"),
                     false,
                     Some(model_val),
                 ))
@@ -3311,7 +3307,11 @@ function handle(cmd) {
       send({ id: cmd.id, type: "response", command: "set_model", success: true, data: state.model });
       return;
     case "set_thinking_level":
-      state.thinkingLevel = cmd.level;
+      const level = cmd.level === "off" ? "low" : cmd.level;
+      if (state.thinkingLevel !== level) {
+        state.thinkingLevel = level;
+        send({ type: "thinking_level_changed", level });
+      }
       send({ id: cmd.id, type: "response", command: "set_thinking_level", success: true });
       return;
     case "new_session":
@@ -3841,17 +3841,20 @@ function handle(cmd) {
         assert!(cleared.text.contains("visible follow-up"));
         assert!(cleared.text.len() <= DEFAULT_MAX_BYTES);
 
-        mgr.rpc_call(
-            "owner",
-            sid,
-            RpcAction::SetModel {
-                provider: "mock-provider".to_string(),
-                model_id: "changed-model".to_string(),
-                thinking_level: Some("high".to_string()),
-            },
-        )
-        .await
-        .expect("set model and thinking");
+        let changed = mgr
+            .rpc_call(
+                "owner",
+                sid,
+                RpcAction::SetModel {
+                    provider: "mock-provider".to_string(),
+                    model_id: "changed-model".to_string(),
+                    thinking_level: Some("off".to_string()),
+                },
+            )
+            .await
+            .expect("set model and thinking");
+        assert_eq!(changed.thinking_level.as_deref(), Some("low"));
+        assert!(!changed.text.contains("off"), "{}", changed.text);
         let summary = mgr
             .list_sessions(SessionStateFilter::Active, None)
             .remove(0);
@@ -3859,7 +3862,7 @@ function handle(cmd) {
             summary.model.as_deref(),
             Some("mock-provider/changed-model")
         );
-        assert_eq!(summary.thinking_level.as_deref(), Some("high"));
+        assert_eq!(summary.thinking_level.as_deref(), Some("low"));
         mgr.rpc_call(
             "owner",
             sid,

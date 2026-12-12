@@ -605,7 +605,7 @@ fn validate_strict_json(rel_path: &Path, content: &str, force: bool) -> Result<(
     if force || !is_strict_json_config_path(rel_path) {
         return Ok(());
     }
-    // Match Pi 1.8.0's `JSON.parse(stripBom(...))`: tolerate one leading UTF-8 BOM, reject JSONC.
+    // Match Pi's `JSON.parse(stripBom(...))`: tolerate one leading UTF-8 BOM, reject JSONC.
     let stripped = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     serde_json::from_str::<serde_json::Value>(stripped).map_err(|err| {
         HarnessError::InvalidJson {

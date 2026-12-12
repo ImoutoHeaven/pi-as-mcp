@@ -41,9 +41,9 @@ enum ProcControl {
 }
 
 enum MetadataUpdate {
-    State,
-    Model,
-    Thinking(String),
+    GetState,
+    SetModel,
+    CycleModel,
 }
 
 impl MetadataUpdate {
@@ -51,16 +51,17 @@ impl MetadataUpdate {
         if !response.success {
             return None;
         }
+        let data = response.data.as_ref().filter(|v| v.is_object())?;
         match self {
-            Self::State => {
-                state.update_pi_state(PiState::from_data(response.data.as_ref()?).ok()?);
+            Self::GetState => {
+                state.update_pi_state(PiState::from_data(data).ok()?);
             }
-            Self::Model => {
-                let model = response.data.as_ref().filter(|value| !value.is_null())?;
+            Self::SetModel => state.pi_state.model = Some(data.clone()),
+            Self::CycleModel => {
+                let model = data.get("model").filter(|v| v.is_object())?;
+                let level = data.get("thinkingLevel")?.as_str()?;
                 state.pi_state.model = Some(model.clone());
-            }
-            Self::Thinking(level) => {
-                state.pi_state.thinking_level = Some(level);
+                state.pi_state.thinking_level = Some(level.to_string());
             }
         }
         Some(state.pi_state.clone())
@@ -254,12 +255,9 @@ impl RpcShared {
             return Err(self.process_exited_error());
         }
         let metadata = match command {
-            "get_state" => Some(MetadataUpdate::State),
-            "set_model" => Some(MetadataUpdate::Model),
-            "set_thinking_level" => obj
-                .get("level")
-                .and_then(Value::as_str)
-                .map(|level| MetadataUpdate::Thinking(level.to_string())),
+            "get_state" => Some(MetadataUpdate::GetState),
+            "set_model" => Some(MetadataUpdate::SetModel),
+            "cycle_model" => Some(MetadataUpdate::CycleModel),
             _ => None,
         };
         let response = self.register_pending(id.clone(), metadata);
@@ -690,7 +688,7 @@ impl RpcClient {
         }
     }
 
-    /// Enqueue set_thinking_level; the response applies its level in wire arrival order.
+    /// Pi acknowledges the request but only reports effective changes via thinking_level_changed.
     pub fn set_thinking_level(
         &self,
         level: &str,
@@ -1474,7 +1472,10 @@ function handle(cmd) {
       send({ id: cmd.id, type: "response", command: "set_model", success: true, data: state.model });
       return;
     case "set_thinking_level":
-      state.thinkingLevel = cmd.level;
+      if (state.thinkingLevel !== cmd.level) {
+        state.thinkingLevel = cmd.level;
+        send({ type: "thinking_level_changed", level: state.thinkingLevel });
+      }
       send({ id: cmd.id, type: "response", command: "set_thinking_level", success: true });
       return;
     case "new_session":
@@ -2255,13 +2256,18 @@ function handle(cmd) {
 
         let thinking_a = client.set_thinking_level("low");
         let command_a = queued_command(&mut received);
-        let thinking_b = client.set_thinking_level("high");
+        let thinking_b = client.raw_rpc(json!({"type": "set_thinking_level", "level": "minimal"}));
         let command_b = queued_command(&mut received);
+        handle_json_record(
+            &client.shared,
+            json!({"type": "thinking_level_changed", "level": "low"}),
+        );
         complete_command(&client, &command_a, Value::Null);
+        // Pi clamps minimal to the current level, so there is no second event.
         complete_command(&client, &command_b, Value::Null);
         thinking_b.await.expect("thinking B");
         thinking_a.await.expect("thinking A waiter finishes last");
-        assert_eq!(client.pi_state().thinking_level.as_deref(), Some("high"));
+        assert_eq!(client.pi_state().thinking_level.as_deref(), Some("low"));
 
         let state_a = client.get_state();
         let command_a = queued_command(&mut received);
@@ -2283,12 +2289,26 @@ function handle(cmd) {
             client.pi_state().session_file.as_deref(),
             Some("session-b.jsonl")
         );
+    }
 
-        let abandoned = client.set_thinking_level("medium");
+    #[tokio::test]
+    async fn cycle_model_updates_state_after_waiter_drop_and_ignores_null() {
+        let (client, mut received) = client_without_process();
+        let abandoned = client.raw_rpc(json!({"type": "cycle_model"}));
         let command = queued_command(&mut received);
         drop(abandoned);
-        complete_command(&client, &command, Value::Null);
-        assert_eq!(client.pi_state().thinking_level.as_deref(), Some("medium"));
+        complete_command(
+            &client,
+            &command,
+            json!({"model": {"provider": "mock", "id": "next"}, "thinkingLevel": "medium"}),
+        );
+
+        let unchanged = client.raw_rpc(json!({"type": "cycle_model"}));
+        complete_command(&client, &queued_command(&mut received), Value::Null);
+        unchanged.await.expect("no other model");
+        let state = client.pi_state();
+        assert_eq!(state.model_display().as_deref(), Some("mock/next"));
+        assert_eq!(state.thinking_level.as_deref(), Some("medium"));
         assert!(
             client
                 .shared

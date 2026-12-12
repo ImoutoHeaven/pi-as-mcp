@@ -1,6 +1,6 @@
 # pi-mcp
 
-`pi-mcp` is a single-binary Rust Model Context Protocol (MCP) server that exposes the [Pi coding agent](https://github.com/earendil-works/pi-coding-agent) (`@earendil-works/pi-coding-agent` `>= 1.5.2 < 2.0.0`, verified against `1.8.0`) as a long-lived, operator-controlled service over Pi's black-box `pi --mode rpc` JSONL protocol and non-interactive CLI.
+`pi-mcp` is a single-binary Rust Model Context Protocol (MCP) server that exposes the [Pi coding agent](https://github.com/earendil-works/pi-coding-agent) (`@earendil-works/pi-coding-agent` `1.10.0`) as a long-lived, operator-controlled service over Pi's black-box `pi --mode rpc` JSONL protocol and non-interactive CLI.
 
 The calling agent acts as Pi's administrator: managing sessions, driving RPC turns and extension UI prompts, inspecting bundled Pi documentation, editing Pi's `agentDir` configuration, and upgrading Pi cleanly without linking Pi TypeScript internals. Security isolation belongs at the deployment and authentication boundary (such as `oauth2-mcp-gateway`, bearer tokens, or OS/container permissions).
 
@@ -116,7 +116,7 @@ python3 scripts/ci/run-tests.py
 
 On Windows, invoke `python scripts/ci/run-tests.py`.
 
-The real-Pi Docker suite builds `pi-mcp` from the repository and copies the E2E scripts into the image. It runs `@earendil-works/pi-coding-agent@1.8.0` with a local OpenAI-compatible mock LLM endpoint and the suite's Node MCP client, covering stdio and Streamable HTTP without paid LLM API calls. Build the image and run it in an ephemeral container:
+The real-Pi Docker suite builds `pi-mcp` from the repository and copies the E2E scripts into the image. It runs `@earendil-works/pi-coding-agent@1.10.0` with a local OpenAI-compatible mock LLM endpoint and the suite's Node MCP client, covering stdio and Streamable HTTP without paid LLM API calls. Build the image and run it in an ephemeral container:
 
 ```bash
 docker build -f tests/e2e-docker/Dockerfile -t pi-mcp-e2e .

@@ -20,7 +20,13 @@ cat > "${PI_CODING_AGENT_DIR}/models.json" <<EOF
       "apiKey": "fake-e2e-key",
       "models": [
         {
+          "id": "limited",
+          "reasoning": true,
+          "thinkingLevelMap": { "off": null, "minimal": null }
+        },
+        {
           "id": "fake-model",
+          "reasoning": false,
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         }
       ]

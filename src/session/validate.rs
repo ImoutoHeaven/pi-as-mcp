@@ -47,8 +47,11 @@ const VALUE_TAKING_FLAGS: &[&str] = &[
     "--session-dir",
     "--agent-dir",
     "--name",
+    "-n",
     "--tools",
+    "-t",
     "--exclude-tools",
+    "-xt",
     "--system-prompt",
     "--append-system-prompt",
     "--extension",
@@ -238,12 +241,12 @@ pub fn validate_and_resolve_args(
         seen_flags,
         &["--agent-dir"],
     )?;
-    check_collision(req.name.is_some(), "name", seen_flags, &["--name"])?;
+    check_collision(req.name.is_some(), "name", seen_flags, &["--name", "-n"])?;
     check_collision(
         req.approve.is_some(),
         "approve",
         seen_flags,
-        &["--approve", "--no-approve"],
+        &["--approve", "-a", "--no-approve", "-na"],
     )?;
 
     // Pi mutual-exclusion validation across typed fields + raw `args`.
@@ -548,6 +551,22 @@ mod tests {
     }
 
     #[test]
+    fn short_name_and_tool_flags_preserve_values_and_reject_duplicate_name() {
+        let mut req = StartSessionRequest {
+            args: ["-n", "worker", "-t", "read,grep", "-xt", "bash"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(validate_and_build_args(&req).unwrap(), req.args);
+        req.name = Some("other".to_string());
+        assert!(matches!(
+            validate_and_build_args(&req),
+            Err(ValidationError::FieldFlagCollision { field: "name", .. })
+        ));
+    }
+
+    #[test]
     fn value_taking_flags_and_collisions_and_mutual_exclusion() {
         // Valid flags with values should pass.
         let ok_req = StartSessionRequest {
@@ -577,18 +596,20 @@ mod tests {
             Err(ValidationError::FieldFlagCollision { field: "model", .. })
         ));
 
-        let col2 = StartSessionRequest {
-            approve: Some(false),
-            args: vec!["--approve".to_string()],
-            ..Default::default()
-        };
-        assert!(matches!(
-            validate_and_build_args(&col2),
-            Err(ValidationError::FieldFlagCollision {
-                field: "approve",
-                ..
-            })
-        ));
+        for flag in ["--approve", "--no-approve", "-a", "-na"] {
+            let req = StartSessionRequest {
+                approve: Some(false),
+                args: vec![flag.to_string()],
+                ..Default::default()
+            };
+            assert!(matches!(
+                validate_and_build_args(&req),
+                Err(ValidationError::FieldFlagCollision {
+                    field: "approve",
+                    ..
+                })
+            ));
+        }
 
         // Mutual exclusion: --fork with --session / --continue / -c / --no-session.
         for bad in [

@@ -1,4 +1,4 @@
-// End-to-end test suite exercising the compiled `pi-mcp` binary against real Pi 1.8.0
+// End-to-end test suite exercising the compiled `pi-mcp` binary against real Pi
 // (`@earendil-works/pi-coding-agent`) and the local `fake-llm.mjs` server.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -83,7 +83,7 @@ class StdioMcpClient {
 }
 
 async function testStdioRealPi() {
-  console.log("[1/2] Testing stdio MCP + real Pi 1.8.0 + fake-LLM...");
+  console.log("[1/2] Testing stdio MCP + real Pi + fake-LLM...");
 
   // 1a. Verify 2025-11-25 legacy version isolation.
   {
@@ -119,7 +119,7 @@ async function testStdioRealPi() {
     _meta: META_2026,
   });
   const verText = verResp.result.contents[0].text;
-  assert.ok(verText.includes("1.8.0"), `expected 1.8.0 in pi://version, got: ${verText}`);
+  assert.equal(verText, process.env.EXPECTED_PI_VERSION, "pi://version");
 
   const docsResp = await client.request("resources/read", {
     uri: "pi://docs",
@@ -139,13 +139,13 @@ async function testStdioRealPi() {
     `expected non-empty content for pi://docs/${firstDoc}`,
   );
 
-  // Real Pi 1.8.0 RPC session start + prompt + get_state.
+  // Real Pi RPC session start + prompt + get_state.
   const startOut = await client.callTool("pi_session", {
     action: "start",
     name: "real-pi-1",
     model: "fake/fake-model",
     noSession: true,
-    args: ["--no-extensions", "--no-mcp"],
+    args: ["--no-extensions", "--no-mcp", "-xt", "bash", "--models", "fake/fake-model,fake/limited"],
     startTimeoutMs: 30000,
   });
   assert.ok(startOut.includes("real-pi-1"), `unexpected start output: ${startOut}`);
@@ -153,11 +153,11 @@ async function testStdioRealPi() {
   const promptOut = await client.callTool("pi_rpc", {
     session: "real-pi-1",
     action: "prompt",
-    message: "SAY hello from real pi 1.8.0",
+    message: "SAY hello from real pi",
     waitMs: 30000,
   });
   assert.ok(
-    promptOut.includes("hello from real pi 1.8.0"),
+    promptOut.includes("hello from real pi"),
     `expected fake-LLM reply in prompt output, got: ${promptOut}`,
   );
 
@@ -166,6 +166,22 @@ async function testStdioRealPi() {
     action: "get_state",
   });
   assert.ok(stateOut.includes("fake-model"), `expected fake-model in state: ${stateOut}`);
+
+  const limited = await client.callTool("pi_rpc", {
+    session: "real-pi-1",
+    action: "set_model",
+    provider: "fake",
+    modelId: "limited",
+    thinkingLevel: "off",
+  });
+  assert.match(limited, /^.*model=fake\/limited thinking=low\b/);
+
+  const cycled = await client.callTool("pi_rpc", {
+    session: "real-pi-1",
+    action: "raw_rpc",
+    payload: { type: "cycle_model" },
+  });
+  assert.match(cycled, /^.*model=fake\/fake-model thinking=off\b/);
 
   // pi_config write / read / edit / delete.
   await client.callTool("pi_config", {
@@ -201,11 +217,11 @@ async function testStdioRealPi() {
   });
 
   await client.close();
-  console.log("  -> stdio real Pi 1.8.0 E2E passed.");
+  console.log("  -> stdio real Pi E2E passed.");
 }
 
 async function testHttpSep3415RealPi() {
-  console.log("[2/2] Testing HTTP + SEP-3415 events with real Pi 1.8.0...");
+  console.log("[2/2] Testing HTTP + SEP-3415 events with real Pi...");
 
   const token = "docker-e2e-bearer-token-0123456789";
   const namespace = `docker-e2e-http-${process.pid}`;
@@ -338,7 +354,7 @@ async function testHttpSep3415RealPi() {
       `expected http-real-pi in polled events: ${JSON.stringify(events)}`,
     );
 
-    console.log("  -> HTTP + SEP-3415 real Pi 1.8.0 E2E passed.");
+    console.log("  -> HTTP + SEP-3415 real Pi E2E passed.");
   } finally {
     await stopDaemon();
   }
@@ -346,4 +362,4 @@ async function testHttpSep3415RealPi() {
 
 await testStdioRealPi();
 await testHttpSep3415RealPi();
-console.log("ALL DOCKER REAL PI 1.8.0 E2E CHECKS PASSED!");
+console.log("ALL DOCKER REAL PI E2E CHECKS PASSED!");

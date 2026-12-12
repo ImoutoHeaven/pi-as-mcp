@@ -1,6 +1,6 @@
 # pi-mcp Design and Architecture
 
-`pi-mcp` is a single-binary Rust MCP server that exposes the Pi coding agent (`@earendil-works/pi-coding-agent` `>= 1.5.2 < 2.0.0`, verified against `1.8.0`) as a long-lived, agent-operated service over Pi's black-box `pi --mode rpc` JSONL protocol and non-interactive CLI.
+`pi-mcp` is a single-binary Rust MCP server that exposes the Pi coding agent (`@earendil-works/pi-coding-agent` `1.10.0`) as a long-lived, agent-operated service over Pi's black-box `pi --mode rpc` JSONL protocol and non-interactive CLI.
 
 ## 1. Product Contract, Topology, and Trust Model
 
@@ -114,7 +114,7 @@ For `prompt` and the optional `pi_session(action="start")` prompt, `waitMs` is o
 - **Universal forward-compatible passthrough**:
   - `raw_rpc`: `payload` (arbitrary JSON object with `"type"`, e.g. `cycle_model`, `get_available_models`, `set_thinking_level`, `get_entries` with `since`, `get_tree`, `fork`, `clone`, `new_session`, `switch_session`, `get_session_stats`, `export_html`, `get_commands`, `set_session_name`, or any future Pi RPC command).
   - `pi-mcp` assigns a unique `id`, writes one `\n`-terminated JSON line to Pi's stdin, correlates the matching `response`, and returns it verbatim.
-  - **State synchronization**: `RpcBridge` updates tracked session state from Pi's authoritative event stream (`agent_start`, `agent_settled`, `compaction_start`, `compaction_end`, `extension_ui_request`). When `raw_rpc` succeeds for a session-mutating command (`new_session`, `switch_session`, `fork`, `clone`), `RpcBridge` issues a lightweight `get_state` refresh so tracked `sessionFile`, `model`, and `thinkingLevel` stay accurate. `set_session_name` via `raw_rpc` updates Pi's internal `sessionName` only and does not rename the `pi-mcp` alias.
+  - **State synchronization**: `RpcBridge` updates tracked session state from Pi's authoritative event stream (`agent_start`, `agent_settled`, `compaction_start`, `compaction_end`, `extension_ui_request`). Pi reports the effective thinking level through `thinking_level_changed` when it changes. A successful `cycle_model` response supplies both `model` and `thinkingLevel` when a switch occurs. When `raw_rpc` succeeds for a session-mutating command (`new_session`, `switch_session`, `fork`, `clone`), `RpcBridge` issues a lightweight `get_state` refresh so tracked `sessionFile`, `model`, and `thinkingLevel` stay accurate. `set_session_name` via `raw_rpc` updates Pi's internal `sessionName` only and does not rename the `pi-mcp` alias.
 
 ### 3.3 `pi_cli` — Non-Interactive Harness CLI, Docs Fallback, and Graceful Upgrade
 Executes the host's `pi` binary directly (independent of any running RPC session) or reads bundled Pi docs.
@@ -125,7 +125,7 @@ Executes the host's `pi` binary directly (independent of any running RPC session
   - Flag queries: `help` (`--help`), `version` (`--version`), `list_models` (`--list-models` + optional `args`).
   - Bundled docs reader: `docs` (optional `name`: lists available `docs/*.md` when omitted, or returns the named Markdown file verbatim; same backend as `pi://docs` and `pi://docs/{name}`).
 - **TUI guard (pre-spawn rejection)**:
-  - Rejects `config`, **all** `auth login` invocations (in Pi `1.8.0`, `pi auth login` always requires an interactive TTY even with `--api-key` or `--no-browser`), and **all** `mcp login` invocations (interactive browser/redirect flow).
+  - Rejects `config`, **all** `auth login` invocations (`pi auth login` always requires an interactive TTY even with `--api-key` or `--no-browser`), and **all** `mcp login` invocations (interactive browser/redirect flow).
   - Returns an actionable hint directing the agent to `pi_config` (`settings.json`, `auth.json`, `mcp.json`) so headless calls never hang.
 - **Daemon-coordinated graceful `update`**:
   - **Non-draining fast paths**: If `action: "update"` passes `--help`/`-h` or only `--models` (catalog-only update), no sessions are drained; `pi update ...` runs directly (and invalidates `docs` cache for `--models`).
@@ -155,7 +155,7 @@ Operates directly on Pi's resolved configuration directory (`agentDir`: `PI_MCP_
   - `edit`: batch exact-match text replacement evaluated against the original file. Each old text must occur exactly once, counting overlapping occurrences; all hunks are validated before atomic write, and all mismatches are reported without partial edits.
   - `delete`: removes a regular file or empty directory inside `agentDir`.
 - **Confinement (trust boundary, not redaction)**: Every path is resolved strictly relative to an anchored `agentDir` handle; `..` traversal and symlinks/reparse points resolving outside `agentDir` are refused. Inside `agentDir`, **all files are readable and writable without redaction or allowlist filtering** (`settings.json`, `auth.json`, `models.json`, `mcp.json`, `extensions/`, `skills/`, `prompts/`, `themes/`).
-- **Strict JSON safety rail**: Writing or editing Pi's four top-level JSON config files (`settings.json`, `auth.json`, `models.json`, `mcp.json`) validates strict JSON syntax (tolerating a leading UTF-8 BOM, matching Pi `1.8.0`'s `JSON.parse(stripBom(...))`) and rejects malformed JSON before replacing the file unless `force: true` is passed.
+- **Strict JSON safety rail**: Writing or editing Pi's four top-level JSON config files (`settings.json`, `auth.json`, `models.json`, `mcp.json`) validates strict JSON syntax (tolerating a leading UTF-8 BOM, matching Pi's `JSON.parse(stripBom(...))`) and rejects malformed JSON before replacing the file unless `force: true` is passed.
 
 ### 3.5 Self-Discovery: MCP Resources
 - **Static Resources**:
@@ -178,7 +178,7 @@ Operates directly on Pi's resolved configuration directory (`agentDir`: `PI_MCP_
 - Non-JSON stdout lines and `stderr` are captured in a bounded `4 KiB` diagnostic tail surfaced on startup failure or unexpected exit.
 
 ### 4.2 Turn, Compaction, and Bash Completion State Machine
-Verified against Pi `1.8.0` (`docs/rpc.md`, `docs/rpc-commands.md`) and `pi-subagent-rpc-extension/src/rpc.ts`:
+Verified against Pi `1.10.0` (`docs/rpc.md`, `docs/rpc-commands.md`) and `pi-subagent-rpc-extension/src/rpc.ts`:
 1. **`prompt` dispositions**:
    - `success: false`: returns a tool error with Pi's error message while the call awaits acknowledgement. If the call has already returned for UI or its wait budget, the rejection remains available in bounded output through `poll` and emits `pi.error`.
    - `data.disposition == "handled"`: extension/input handler consumed the prompt without starting a run; return immediately with any captured output/notices (never wait for `agent_settled`).
@@ -285,4 +285,4 @@ All verification runs offline-safe with zero paid LLM API calls:
 3. **Mock-Pi Integration Tests**:
    - Deterministic fake `pi` harness testing `pi_session`, all `pi_rpc` actions including `raw_rpc` state sync and `bash`/`abort_bash`, `pi_cli` TUI guards and `update` graceful drain (`waiting_ui` + queued messages + active bash + `gate` window + failed update recovery + stripped-flag lazy respawn), daemon disconnect survival, HTTP bearer auth, `server/discover`, `2025-11-25` vs `2026-07-28` isolation, and SEP-3415 `events/list|poll|stream`.
 4. **Real-Pi Docker E2E**:
-   - Ephemeral `docker run --rm` container using an image built from `tests/e2e-docker/Dockerfile` (source compiled in the builder stage and E2E scripts copied into the runtime image) running real `@earendil-works/pi-coding-agent` `1.8.0` against a local mock OpenAI-compatible HTTP LLM server (same pattern as `pi-subagent-rpc-extension/test/fake-llm.mjs`), exercising `pi-mcp` over stdio and Streamable HTTP with the suite's Node MCP client, including lifecycle, RPC, resources, configuration, protocol-version isolation, and SEP-3415 polling.
+   - Ephemeral `docker run --rm` container using an image built from `tests/e2e-docker/Dockerfile` (source compiled in the builder stage and E2E scripts copied into the runtime image) running real `@earendil-works/pi-coding-agent` `1.10.0` against a local mock OpenAI-compatible HTTP LLM server (same pattern as `pi-subagent-rpc-extension/test/fake-llm.mjs`), exercising `pi-mcp` over stdio and Streamable HTTP with the suite's Node MCP client, including lifecycle, RPC, resources, configuration, protocol-version isolation, and SEP-3415 polling.

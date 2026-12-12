@@ -29,7 +29,7 @@ import readline from "node:readline";
 const argv = process.argv.slice(2);
 
 if (argv.includes("--version") || argv.includes("-v")) {
-  process.stdout.write("1.8.0\n");
+  process.stdout.write("1.10.0\n");
   process.exit(0);
 }
 
@@ -167,7 +167,7 @@ impl TestEnv {
         let docs_dir = agent_dir
             .join("install")
             .join("releases")
-            .join("1.8.0")
+            .join("1.10.0")
             .join("node_modules")
             .join("@earendil-works")
             .join("pi-coding-agent")
@@ -176,8 +176,11 @@ impl TestEnv {
         fs::create_dir_all(&docs_dir).expect("create docs dir");
         fs::create_dir_all(&bin_dir).expect("create bin dir");
 
-        fs::write(agent_dir.join("install").join("current-version"), "1.8.0\n")
-            .expect("write current-version");
+        fs::write(
+            agent_dir.join("install").join("current-version"),
+            "1.10.0\n",
+        )
+        .expect("write current-version");
         fs::write(docs_dir.join("cli.md"), "# Pi CLI Reference\n").expect("write cli.md");
         fs::write(docs_dir.join("rpc-commands.md"), "# RPC Commands\n")
             .expect("write rpc-commands.md");
@@ -596,7 +599,7 @@ async fn stdio_full_lifecycle_tools_resources_config_update_and_cleanup() {
     let ver_text = ver_res["result"]["contents"][0]["text"]
         .as_str()
         .expect("version text");
-    assert!(ver_text.contains("1.8.0"), "unexpected version: {ver_text}");
+    assert_eq!(ver_text, "1.10.0");
 
     let docs_res = client
         .request(
